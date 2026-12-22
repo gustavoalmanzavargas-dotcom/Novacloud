@@ -14,12 +14,21 @@ import { spawn, spawnSync } from 'child_process';
 import http from 'http';
 import net from 'net';
 import { novaAgentConfigured, novaAgentRequest, novaAgentUpload } from './server/novaAgentClient';
-import { loginRateLimit, novaEngineStats } from './server/novaAdapter';
+import {
+  cachedClusterSummary, cachedSessionUser, invalidateClusterCache,
+  invalidateSessionUser, loginRateLimit, novaEngineStats, peekClusterSummary,
+  writeRateLimit, type SessionUser,
+} from './server/novaAdapter';
 
 dotenv.config();
 
 if (!process.env.DATABASE_URL || !process.env.SESSION_SECRET) {
   throw new Error('DATABASE_URL and SESSION_SECRET must be set');
+}
+
+declare global {
+  // eslint-disable-next-line @typescript-eslint/no-namespace
+  namespace Express { interface Request { novaUser?: SessionUser } }
 }
 
 declare module 'express-session' {
@@ -249,6 +258,7 @@ async function syncNovaAgentInventory() {
     await pool.query(`DELETE FROM resources WHERE provider = 'nova-native' AND type = 'container'`);
   }
 
+  invalidateClusterCache();
   publishNovaEvent('resource-sync', {
     hostId: host.id,
     instances: instanceIds.length,
@@ -285,7 +295,13 @@ async function finishJob(id: string, status: 'succeeded' | 'failed', output: any
   publishNovaEvent('job-update', { id, status, output: output || {}, error: error || null });
 }
 
-app.set('trust proxy', 1);
+// Behind Nginx/Cloudflare Tunnel (the installer's default) one proxy hop
+// is trusted so req.ip/req.protocol are the real client's. Set
+// TRUST_PROXY=0 for a direct LAN install with no proxy in front.
+app.set('trust proxy', process.env.TRUST_PROXY === '0' || process.env.TRUST_PROXY === 'false'
+  ? false
+  : /^\d+$/.test(process.env.TRUST_PROXY || '') ? Number(process.env.TRUST_PROXY) : 1);
+app.disable('x-powered-by');
 app.use(express.json({ limit: '1mb' }));
 app.use(session({
   store: new PgStore({ pool, createTableIfMissing: true }),
@@ -295,11 +311,15 @@ app.use(session({
   saveUninitialized: false,
   cookie: {
     httpOnly: true,
-    sameSite: 'strict',
-    secure: process.env.COOKIE_SECURE !== 'false',
+    sameSite: 'lax',
+    // 'auto': Secure on HTTPS (domain/Cloudflare Tunnel), usable on LAN HTTP.
+    // Force with COOKIE_SECURE=true/false.
+    secure: process.env.COOKIE_SECURE === 'true' ? true
+      : process.env.COOKIE_SECURE === 'false' ? false : 'auto',
     maxAge: 8 * 60 * 60 * 1000,
   },
 }));
+app.use(writeRateLimit);
 
 app.get('/api/health', async (_req, res) => {
   try {
@@ -310,18 +330,44 @@ app.get('/api/health', async (_req, res) => {
   }
 });
 
+// Account+IP lockout behind the Nova Engine login rate limiter:
+// 5 failures lock that account from that IP for 15 minutes.
+const loginFailures = new Map<string, { count: number; lockedUntil: number; updatedAt: number }>();
+const DUMMY_PASSWORD_HASH = bcrypt.hashSync('novacloud-timing-equalizer', 12);
+
 app.post('/api/auth/login', loginRateLimit, async (req, res) => {
   const email = String(req.body?.email || '').trim().toLowerCase();
   const password = String(req.body?.password || '');
+  const failKey = `${email}|${req.ip || 'unknown'}`;
+  const failure = loginFailures.get(failKey);
+  if (failure && failure.lockedUntil > Date.now()) {
+    res.setHeader('Retry-After', String(Math.ceil((failure.lockedUntil - Date.now()) / 1000)));
+    return res.status(429).json({ error: 'Too many failed login attempts; account temporarily locked' });
+  }
   const result = await pool.query(
     'SELECT id, email, display_name, password_hash, role FROM users WHERE email = $1 AND active = TRUE',
     [email],
   );
   const user = result.rows[0];
-  if (!user || !(await bcrypt.compare(password, user.password_hash))) {
+  // Compare against a dummy hash for unknown accounts: same timing, same error.
+  const passwordOk = await bcrypt.compare(password, user?.password_hash || DUMMY_PASSWORD_HASH);
+  if (!user || !passwordOk) {
+    if (loginFailures.size > 10000) {
+      const cutoff = Date.now() - 15 * 60 * 1000;
+      for (const [k, v] of loginFailures) if (v.updatedAt < cutoff && v.lockedUntil < Date.now()) loginFailures.delete(k);
+    }
+    const entry = failure || { count: 0, lockedUntil: 0, updatedAt: 0 };
+    entry.count += 1;
+    entry.updatedAt = Date.now();
+    if (entry.count >= 5) { entry.lockedUntil = Date.now() + 15 * 60 * 1000; entry.count = 0; }
+    loginFailures.set(failKey, entry);
     return res.status(401).json({ error: 'Invalid email or password' });
   }
+  loginFailures.delete(failKey);
+  // Regenerate the session id on privilege change (fixation protection).
+  await new Promise<void>((resolve) => req.session.regenerate(() => resolve()));
   req.session.userId = user.id;
+  invalidateSessionUser(String(user.id));
   await pool.query('UPDATE users SET last_login_at = NOW() WHERE id = $1', [user.id]);
   res.json({ user: { id: user.id, email: user.email, displayName: user.display_name, role: user.role } });
 });
@@ -344,17 +390,36 @@ app.get('/api/auth/me', async (req, res) => {
   res.json({ user: { id: user.id, email: user.email, displayName: user.display_name, role: user.role } });
 });
 
+async function loadSessionUser(req: Request): Promise<SessionUser | null> {
+  if (!req.session.userId) return null;
+  const userId = String(req.session.userId);
+  return cachedSessionUser(userId, async () => {
+    const result = await pool.query(
+      'SELECT id, email, role FROM users WHERE id = $1 AND active = TRUE',
+      [userId],
+    );
+    const row = result.rows[0];
+    return row ? { id: String(row.id), email: row.email, role: row.role } : null;
+  });
+}
+
 async function requireAuth(req: Request, res: Response, next: NextFunction) {
-  if (!req.session.userId) return res.status(401).json({ error: 'Authentication required' });
+  // Re-check the account on every request (15s NovaCache): a deactivated
+  // or deleted user loses access promptly, not at session expiry.
+  const user = await loadSessionUser(req).catch(() => null);
+  if (!user) return res.status(401).json({ error: 'Authentication required' });
+  req.novaUser = user;
+  // Viewer role is read-only across the whole API.
+  if (user.role === 'viewer' && !['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+    return res.status(403).json({ error: 'Viewer access is read-only' });
+  }
   next();
 }
 async function requireAdmin(req: Request, res: Response, next: NextFunction) {
-  if (!req.session.userId) return res.status(401).json({ error: 'Authentication required' });
-  const result = await pool.query(
-    'SELECT role FROM users WHERE id = $1 AND active = TRUE',
-    [req.session.userId],
-  );
-  if (result.rows[0]?.role !== 'admin') return res.status(403).json({ error: 'Administrator access required' });
+  const user = req.novaUser || await loadSessionUser(req).catch(() => null);
+  if (!user) return res.status(401).json({ error: 'Authentication required' });
+  req.novaUser = user;
+  if (user.role !== 'admin') return res.status(403).json({ error: 'Administrator access required' });
   next();
 }
 
@@ -549,10 +614,12 @@ async function getNovaClusterSummary() {
 
 app.get('/api/cluster/summary', requireAuth, async (_req, res) => {
   try {
+    const cached = peekClusterSummary();
+    if (cached) return res.json(cached);
     if (novaAgentConfigured()) {
       try { await syncNovaAgentInventory(); } catch {}
     }
-    res.json(await getNovaClusterSummary());
+    res.json(await cachedClusterSummary(getNovaClusterSummary));
   } catch (error) {
     res.status(500).json({ error: error instanceof Error ? error.message : 'Unable to read Nova cluster state' });
   }
@@ -1576,6 +1643,7 @@ app.patch('/api/iam/users/:id', requireAdmin, async (req, res) => {
                created_at AS "createdAt", last_login_at AS "lastLoginAt"`,
     [req.params.id, role || current.rows[0].role, active ?? current.rows[0].active],
   );
+  invalidateSessionUser(String(req.params.id));
   res.json(result.rows[0]);
 });
 

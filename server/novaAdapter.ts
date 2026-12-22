@@ -1,18 +1,24 @@
 // Nova Engine adapter — the single place NovaCloud touches the shared
-// Cyverax Nova core engine (@cyverax/nova-engine 0.2.0, vendored under
-// vendor/nova-engine/; see vendor/nova-engine/VENDOR.md).
-// Nexus Workspace / NovaNexus is excluded from Nova Engine by the owner's
-// direction and does not integrate this package.
+// Cyverax Nova core engine (@cyverax/nova-engine 0.2.1, vendored under
+// vendor/nova-engine/ at pin 118513c; see vendor/nova-engine/VENDOR.md).
+// Proprietary, not open source. Nexus Workspace / NovaNexus is excluded
+// from Nova Engine by the owner's direction and does not integrate it.
 //
-// First hot path adopted: login throttling. POST /api/auth/login previously
-// had no rate limit at all (bcrypt cost was the only brake). The engine
-// token bucket allows a burst of 10 attempts per IP+account, then refills
-// one token per 90 seconds. Keying by IP+account (not account alone) keeps
-// an attacker from locking a victim out from elsewhere; keying by account
-// too keeps a shared NAT/proxy IP from pooling everyone's budget.
+// Adopted hot paths:
+// 1. Login throttling: POST /api/auth/login token bucket, burst of 10 per
+//    IP+account, refilling one token per 90 seconds (account lockout in
+//    server.ts is the second brake).
+// 2. Write rate limiting: mutating /api requests burst of 120 per
+//    user-or-IP, refilling 2/second; reads and login/logout untouched.
+// 3. NovaCache for the cluster summary (5s TTL, single-flight): the
+//    dashboard polls it and each miss runs five PostgreSQL queries plus an
+//    agent inventory sync. Invalidated after every inventory sync.
+// 4. NovaCache for session-user lookups (15s TTL): requireAuth re-checks
+//    that the account still exists, is active, and what its role is,
+//    without a database query on every request. Invalidated on IAM edits.
 import type { NextFunction, Request, Response } from 'express';
 // @ts-ignore -- vendored compiled engine; types ship beside it in dist/
-import { RateLimiter, NOVA_ENGINE_VERSION } from '../vendor/nova-engine/dist/index.js';
+import { RateLimiter, NovaCache, NOVA_ENGINE_VERSION } from '../vendor/nova-engine/dist/index.js';
 
 export const loginLimiter = new RateLimiter({
   capacity: 10,
@@ -25,7 +31,7 @@ let loginRejected = 0;
 
 export function loginRateLimit(req: Request, res: Response, next: NextFunction) {
   const email = String((req.body as any)?.email || '').trim().toLowerCase();
-  // req.ip honors the app's existing `trust proxy` setting.
+  // req.ip honors the app's `trust proxy` setting.
   const key = `${req.ip || 'unknown'}|${email}`;
   if (!loginLimiter.allow(key)) {
     loginRejected++;
@@ -37,7 +43,52 @@ export function loginRateLimit(req: Request, res: Response, next: NextFunction) 
   return next();
 }
 
-// Real counters from the running limiter for /api/health. No fabricated numbers.
+export const writeLimiter = new RateLimiter({
+  capacity: 120,
+  refillPerSecond: 2,
+  maxKeys: 50_000,
+});
+let writesAllowed = 0;
+let writesRejected = 0;
+
+export function writeRateLimit(req: Request, res: Response, next: NextFunction) {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return next();
+  if (req.path === '/api/auth/login' || req.path === '/api/auth/logout') return next();
+  const userId = (req as any).session?.userId;
+  const key = userId ? `user:${userId}` : `ip:${req.ip || 'unknown'}`;
+  if (!writeLimiter.allow(key)) {
+    writesRejected++;
+    const retryAfterSeconds = Math.max(1, Math.ceil(writeLimiter.retryAfterMs(key) / 1000));
+    res.setHeader('Retry-After', String(retryAfterSeconds));
+    return res.status(429).json({ error: 'Too many requests; retry later' });
+  }
+  writesAllowed++;
+  return next();
+}
+
+// Cluster summary cache: 5s TTL, single-flight via getOrLoad.
+export const clusterCache: any = new NovaCache({ name: 'novacloud-cluster-summary', maxEntries: 4, defaultTtlMs: 5000 });
+export function cachedClusterSummary<T>(loader: () => Promise<T>): Promise<T> {
+  return clusterCache.getOrLoad('summary', loader, 5000);
+}
+export function peekClusterSummary<T>(): T | undefined {
+  return clusterCache.get('summary') as T | undefined;
+}
+export function invalidateClusterCache(): void {
+  clusterCache.invalidate('summary');
+}
+
+// Session-user cache: 15s TTL; IAM role/active edits invalidate the entry.
+export interface SessionUser { id: string; email: string; role: string }
+export const sessionUserCache: any = new NovaCache({ name: 'novacloud-session-users', maxEntries: 10000, defaultTtlMs: 15000 });
+export function cachedSessionUser(userId: string, loader: () => Promise<SessionUser | null>): Promise<SessionUser | null> {
+  return sessionUserCache.getOrLoad(userId, loader, 15000);
+}
+export function invalidateSessionUser(userId: string): void {
+  sessionUserCache.invalidate(userId);
+}
+
+// Real counters from the running limiters/caches for /api/health.
 export function novaEngineStats() {
   return {
     name: '@cyverax/nova-engine',
@@ -49,5 +100,14 @@ export function novaEngineStats() {
       capacity: 10,
       refillPerSecond: 10 / 900,
     },
+    writeLimiter: {
+      allowed: writesAllowed,
+      rejected: writesRejected,
+      trackedKeys: writeLimiter.size,
+      capacity: 120,
+      refillPerSecond: 2,
+    },
+    clusterCache: clusterCache.stats(),
+    sessionUserCache: sessionUserCache.stats(),
   };
 }
