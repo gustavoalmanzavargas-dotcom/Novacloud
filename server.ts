@@ -14,6 +14,7 @@ import { spawn, spawnSync } from 'child_process';
 import http from 'http';
 import net from 'net';
 import { novaAgentConfigured, novaAgentRequest, novaAgentUpload } from './server/novaAgentClient';
+import { loginRateLimit, novaEngineStats } from './server/novaAdapter';
 
 dotenv.config();
 
@@ -303,13 +304,13 @@ app.use(session({
 app.get('/api/health', async (_req, res) => {
   try {
     await pool.query('SELECT 1');
-    res.json({ status: 'healthy', database: 'connected', version: '1.0.0' });
+    res.json({ status: 'healthy', database: 'connected', version: '1.0.0', novaEngine: novaEngineStats() });
   } catch {
     res.status(503).json({ status: 'unhealthy', database: 'unavailable' });
   }
 });
 
-app.post('/api/auth/login', async (req, res) => {
+app.post('/api/auth/login', loginRateLimit, async (req, res) => {
   const email = String(req.body?.email || '').trim().toLowerCase();
   const password = String(req.body?.password || '');
   const result = await pool.query(
