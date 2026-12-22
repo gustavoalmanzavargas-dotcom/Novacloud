@@ -1,6 +1,6 @@
 // Nova Engine adapter — the single place NovaCloud touches the shared
-// Cyverax Nova core engine (@cyverax/nova-engine 0.2.1, vendored under
-// vendor/nova-engine/ at pin 118513c; see vendor/nova-engine/VENDOR.md).
+// Cyverax Nova core engine (@cyverax/nova-engine 0.2.2, vendored under
+// vendor/nova-engine/ at pin 7744e91; see vendor/nova-engine/VENDOR.md).
 // Proprietary, not open source. Nexus Workspace / NovaNexus is excluded
 // from Nova Engine by the owner's direction and does not integrate it.
 //

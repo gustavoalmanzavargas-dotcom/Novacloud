@@ -1,8 +1,8 @@
 # Nova Engine in NovaCloud
 
 NovaCloud's server runs on the shared Cyverax Nova core engine,
-`@cyverax/nova-engine@0.2.1`, vendored under `vendor/nova-engine/` at pin
-`118513c78254c791bcc30b3cf8202bf8012fe17f` (see `VENDOR.md` there).
+`@cyverax/nova-engine@0.2.2`, vendored under `vendor/nova-engine/` at pin
+`7744e91769f89e737a8f464dd4a1e41ad4711fa9` (see `VENDOR.md` there).
 Proprietary, not open source. All engine wiring goes through one adapter,
 `server/novaAdapter.ts`. Nexus Workspace / NovaNexus is excluded from Nova
 Engine and does not integrate it. UI design is unchanged.
@@ -44,3 +44,16 @@ npm test
 npm run lint   # tsc --noEmit
 npm run build
 ```
+
+## 0.2.2 update (2026-12-22)
+
+- Pin bumped 0.2.1 → 0.2.2 (`7744e91`): rate-limiter eviction is now
+  fail-closed — a fresh-key flood can no longer evict a depleted bucket
+  and reset a victim's spent login/write quota; new keys are denied until
+  a bucket fully refills. `maxKeys` is 50,000 on both limiters, sized for
+  the real key population. BoundedPipeline waiter bounds also land in the
+  vendored dist (pipeline not yet adopted here).
+- Verified live in sandbox against real PostgreSQL (embedded): schema
+  applied, server booted, `GET /api/health` reports engine `0.2.2` with
+  live limiter counters; 12 bad logins → 401s then 429 (lockout +
+  limiter). Agent enrollment against a real host remains unverified.

@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { RateLimiter, NovaCache, NOVA_ENGINE_VERSION } from '../vendor/nova-engine/dist/index.js';
 
-test('engine pin is 0.2.1', () => {
-  assert.equal(NOVA_ENGINE_VERSION, '0.2.1');
+test('engine pin is 0.2.2', () => {
+  assert.equal(NOVA_ENGINE_VERSION, '0.2.2');
 });
 
 test('rate limiter allows burst then rejects with retry-after', () => {
@@ -35,4 +35,14 @@ test('cache is single-flight, TTL-bound, and invalidatable', async () => {
   assert.equal(cache.get('summary'), undefined); // expired, not stale-forever
   const stats = cache.stats();
   assert.ok(stats.hits >= 1 && stats.misses >= 1);
+});
+
+test('rate limiter eviction is fail-closed: fresh-key flood cannot reset a spent quota (0.2.2)', () => {
+  const rl = new RateLimiter({ capacity: 1, refillPerSecond: 0.001, maxKeys: 2 });
+  assert.equal(rl.allow('victim'), true);  // victim spends their only token
+  assert.equal(rl.allow('other'), true);   // map now full (2/2), both depleted
+  assert.equal(rl.allow('flood-1'), false); // new key denied, no depleted bucket evicted
+  assert.equal(rl.allow('flood-2'), false);
+  assert.equal(rl.size, 2);                 // bound holds
+  assert.equal(rl.allow('victim'), false);  // victim quota NOT reset by the flood
 });
