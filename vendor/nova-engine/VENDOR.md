@@ -1,6 +1,6 @@
-# Vendored: @cyverax/nova-engine 0.2.1
+# Vendored: @cyverax/nova-engine 0.2.2
 
-- Pin: Ceyeberkepp/NovaEngine `118513c78254c791bcc30b3cf8202bf8012fe17f` (`@cyverax/nova-engine@0.2.1`)
+- Pin: Ceyeberkepp/NovaEngine `7744e91769f89e737a8f464dd4a1e41ad4711fa9` (`@cyverax/nova-engine@0.2.2`)
 - Vendored contents: `dist/` (compiled JS + types), `package.json`,
   `README.md`, `LICENSE`. No build step or registry access needed at install
   time; the host bundler (esbuild) inlines the relative import.
