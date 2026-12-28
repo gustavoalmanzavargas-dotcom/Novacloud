@@ -41,6 +41,16 @@ The Nova Agent currently provides:
 
 The controller can run separately from compute hosts. A compute host needs `/dev/kvm` for hardware-accelerated VM execution.
 
+## Nova Identity + Hybrid Management
+
+Directory (tenants/domains/OUs/groups/devices/roles), Group Policy-style
+policy engine with RSoP, OIDC federation, SCCM/WSUS/MDT-Autopilot control
+planes, hybrid on-prem+cloud sync, NovaMail and Nova Sites administration,
+managed SQL (PostgreSQL-first), Horus/Nexus Workspace/NexusRMM/NovaMDM/
+LightNas stack integration, and versioned Terms acceptance. Parity states
+are honest — partial and not-built items are labeled, never simulated.
+See [docs/HYBRID.md](docs/HYBRID.md).
+
 ## Licensing
 
 NovaCloud is privately developed proprietary software. Source availability in this repository does **not** grant permission to copy, redistribute, modify, sublicense, resell, host for third parties, or deploy the software outside expressly authorized development/evaluation use.

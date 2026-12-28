@@ -1,0 +1,1128 @@
+// NovaCloud hybrid identity/management HTTP layer.
+//
+// Registers directory (AD DS equivalent), policy (GPO equivalent + RSoP),
+// OIDC federation (AD FS equivalent core), SCCM/WSUS/MDT-Autopilot control
+// planes, hybrid sync, NovaMail/SharePoint-equivalent administration,
+// backup/LightNas verification status, managed SQL (PostgreSQL-first),
+// stack-service registry (Horus SIEM/EDR, Nexus Workspace, NexusRMM,
+// NovaMDM, LightNas, ReForge) and Terms acceptance.
+//
+// Honest limits enforced here, not hidden: SAML assertion signing, SMTP/
+// IMAP/POP3/CalDAV protocol servers, SMB serving and Veeam native API are
+// NOT built in this slice; their status endpoints say so plainly. Catalogs
+// and results are populated only by real admin entry or agent reports.
+import crypto from 'node:crypto';
+import type { Express, NextFunction, Request, Response } from 'express';
+import {
+  POLICY_CATALOG, TERMS_BODY, TERMS_VERSION, assertTenantAccess,
+  detectSyncConflicts, deviceMatchesCollection, evaluateCompliance,
+  expandGroupMembers, generateRsaKeyPair, groupsForPrincipal,
+  jwkFromPublicKey, mapClaims, matchProvisioningRegistration, pkceVerify,
+  randomToken, resolveEffectivePolicy, ringPromotionGate, sha256Hex,
+  signJwtRs256, validatePolicySettings, validateTaskSequence,
+  verifyJwtRs256, wouldCreateGroupCycle,
+  type GroupMemberEdge, type PolicyLinkInput,
+} from './hybridCore';
+
+type Handler = (req: Request, res: Response, next: NextFunction) => Promise<unknown> | unknown;
+
+export interface HybridDeps {
+  pool: { query: (text: string, params?: unknown[]) => Promise<{ rows: any[] }> };
+  requireAuth: Handler;
+  requireAdmin: Handler;
+}
+
+const wrap = (fn: (req: Request, res: Response) => Promise<unknown>): Handler =>
+  (req, res) => Promise.resolve(fn(req, res)).catch((error: any) => {
+    if (res.headersSent) return;
+    const status = error?.code === '23505' ? 409 : error?.code === '23503' ? 400 : 500;
+    res.status(status).json({ error: error instanceof Error ? error.message : 'Request failed' });
+  });
+
+function actorId(req: Request): string {
+  return String((req as any).session?.userId || (req as any).novaUser?.id || 'system');
+}
+
+// Generic tenant-scoped CRUD over whitelisted columns. Body keys are the
+// snake_case column names; anything not whitelisted is dropped.
+interface EntityDef { table: string; columns: string[]; tenantColumn?: string }
+const ENTITIES: Record<string, EntityDef> = {
+  tenants: { table: 'tenants', columns: ['name', 'slug', 'status'] },
+  domains: { table: 'domains', columns: ['tenant_id', 'fqdn', 'is_primary', 'verified_at'], tenantColumn: 'tenant_id' },
+  'organizational-units': { table: 'organizational_units', columns: ['tenant_id', 'parent_id', 'name', 'path'], tenantColumn: 'tenant_id' },
+  groups: { table: 'directory_groups', columns: ['tenant_id', 'name', 'type', 'scope', 'ou_id', 'source', 'external_id', 'description'], tenantColumn: 'tenant_id' },
+  devices: { table: 'devices', columns: ['tenant_id', 'hostname', 'ou_id', 'os', 'os_version', 'serial', 'join_type', 'owner_user_id', 'compliance_state', 'source', 'external_id', 'attributes', 'last_seen_at'], tenantColumn: 'tenant_id' },
+  'service-accounts': { table: 'service_accounts', columns: ['tenant_id', 'name', 'description', 'active'], tenantColumn: 'tenant_id' },
+  roles: { table: 'directory_roles', columns: ['tenant_id', 'name', 'permissions', 'is_builtin'], tenantColumn: 'tenant_id' },
+  'role-assignments': { table: 'role_assignments', columns: ['role_id', 'principal_type', 'principal_id', 'scope_type', 'scope_id'] },
+  policies: { table: 'policies', columns: ['tenant_id', 'name', 'description', 'version', 'status'], tenantColumn: 'tenant_id' },
+  'policy-links': { table: 'policy_links', columns: ['policy_id', 'target_type', 'target_id', 'link_order', 'enforced', 'enabled', 'security_group_id', 'filter'] },
+  'oidc-clients': { table: 'oidc_clients', columns: ['tenant_id', 'name', 'redirect_uris', 'grant_types', 'scopes', 'is_first_party', 'stack_service_kind', 'claims_mapping'], tenantColumn: 'tenant_id' },
+  'saml-service-providers': { table: 'saml_service_providers', columns: ['tenant_id', 'entity_id', 'name', 'acs_url', 'name_id_format', 'claims_mapping', 'status'], tenantColumn: 'tenant_id' },
+  'device-collections': { table: 'device_collections', columns: ['tenant_id', 'name', 'rule'], tenantColumn: 'tenant_id' },
+  packages: { table: 'packages', columns: ['tenant_id', 'name', 'version', 'platform', 'source', 'source_ref', 'install_command', 'uninstall_command', 'detection_rule', 'sha256'], tenantColumn: 'tenant_id' },
+  deployments: { table: 'deployments', columns: ['tenant_id', 'package_id', 'collection_id', 'action', 'schedule_at', 'deadline_at', 'maintenance_window', 'status'], tenantColumn: 'tenant_id' },
+  'compliance-baselines': { table: 'compliance_baselines', columns: ['tenant_id', 'name'], tenantColumn: 'tenant_id' },
+  'hybrid-sites': { table: 'hybrid_sites', columns: ['tenant_id', 'name', 'type'], tenantColumn: 'tenant_id' },
+  'sync-agents': { table: 'sync_agents', columns: ['site_id', 'name', 'version', 'status'] },
+  'sync-conflicts': { table: 'sync_conflicts', columns: ['tenant_id', 'entity_type', 'entity_id', 'attribute', 'status'], tenantColumn: 'tenant_id' },
+  'provisioning-profiles': { table: 'provisioning_profiles', columns: ['tenant_id', 'name', 'join_type', 'ou_id', 'policy_ids', 'package_ids', 'naming_template', 'locale', 'timezone', 'keyboard', 'skip_oobe_steps', 'admin_account_mode'], tenantColumn: 'tenant_id' },
+  'device-registrations': { table: 'device_registrations', columns: ['tenant_id', 'serial', 'hardware_hash', 'macs', 'profile_id', 'assigned_user_id', 'status', 'source'], tenantColumn: 'tenant_id' },
+  'task-sequences': { table: 'task_sequences', columns: ['tenant_id', 'name', 'version', 'mode', 'steps'], tenantColumn: 'tenant_id' },
+  'update-catalog': { table: 'update_catalog', columns: ['tenant_id', 'external_id', 'title', 'product', 'classification', 'severity', 'release_date', 'supersedes', 'reboot_required', 'source'], tenantColumn: 'tenant_id' },
+  'update-approvals': { table: 'update_approvals', columns: ['update_id', 'collection_id', 'ring', 'action', 'deadline_at', 'auto_approve_rule'] },
+  'mail-domains': { table: 'mail_domains', columns: ['tenant_id', 'domain', 'dkim_selector', 'spf_status', 'dmarc_status'], tenantColumn: 'tenant_id' },
+  mailboxes: { table: 'mailboxes', columns: ['tenant_id', 'user_id', 'address', 'type', 'quota_mb', 'retention_days', 'legal_hold', 'location'], tenantColumn: 'tenant_id' },
+  'mail-aliases': { table: 'mail_aliases', columns: ['mailbox_id', 'alias'] },
+  'distribution-lists': { table: 'distribution_lists', columns: ['tenant_id', 'address', 'name'], tenantColumn: 'tenant_id' },
+  'nova-sites': { table: 'nova_sites', columns: ['tenant_id', 'name', 'slug', 'template', 'owner_user_id'], tenantColumn: 'tenant_id' },
+  'site-libraries': { table: 'site_libraries', columns: ['site_id', 'name', 'versioning', 'checkout_required'] },
+  'site-documents': { table: 'site_documents', columns: ['library_id', 'path', 'content_type', 'metadata', 'sha256', 'size_bytes'] },
+  'site-lists': { table: 'site_lists', columns: ['site_id', 'name', 'schema'] },
+  'site-list-items': { table: 'site_list_items', columns: ['list_id', 'values'] },
+  'backup-targets': { table: 'backup_targets', columns: ['tenant_id', 'name', 'type', 'endpoint', 'immutable'], tenantColumn: 'tenant_id' },
+  'backup-jobs': { table: 'backup_jobs', columns: ['tenant_id', 'name', 'source_type', 'source_ref', 'target_id', 'schedule', 'retention', 'encryption', 'verify_after_backup'], tenantColumn: 'tenant_id' },
+  'backup-runs': { table: 'backup_runs', columns: ['job_id', 'status', 'size_bytes', 'checksum', 'detail', 'finished_at'] },
+  'stack-services': { table: 'stack_services', columns: ['tenant_id', 'kind', 'name', 'base_url', 'health_path', 'oidc_client_id'], tenantColumn: 'tenant_id' },
+};
+
+function pickColumns(def: EntityDef, body: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const col of def.columns) if (body?.[col] !== undefined) out[col] = body[col];
+  return out;
+}
+
+export function registerHybridRoutes(app: Express, deps: HybridDeps): void {
+  const { pool, requireAuth, requireAdmin } = deps;
+  const q = (text: string, params?: unknown[]) => pool.query(text, params);
+
+  const audit = async (req: Request, action: string, resource: string) => {
+    await q(
+      `INSERT INTO activity_events (actor, action, resource, status, source_ip)
+       VALUES ($1, $2, $3, 'SUCCESS', $4)`,
+      [actorId(req), action, resource, req.ip || null],
+    ).catch(() => undefined);
+  };
+
+  // Seed current Terms version (idempotent).
+  q(`INSERT INTO terms_versions (version, body) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING`,
+    [TERMS_VERSION, TERMS_BODY]).catch(() => undefined);
+
+  // ---------------------------------------------------------------- Terms
+  app.get('/api/terms/current', requireAuth, wrap(async (_req, res) => {
+    const r = await q('SELECT version, body, effective_at FROM terms_versions ORDER BY effective_at DESC LIMIT 1');
+    res.json(r.rows[0] || { version: TERMS_VERSION, body: TERMS_BODY });
+  }));
+
+  app.get('/api/terms/status', requireAuth, wrap(async (req, res) => {
+    const r = await q(
+      'SELECT version, tenant_id, accepted_at FROM terms_acceptances WHERE user_id = $1 ORDER BY accepted_at DESC',
+      [actorId(req)],
+    );
+    res.json({
+      currentVersion: TERMS_VERSION,
+      accepted: r.rows.some((row) => row.version === TERMS_VERSION),
+      acceptances: r.rows,
+    });
+  }));
+
+  app.post('/api/terms/accept', requireAuth, wrap(async (req, res) => {
+    const version = String(req.body?.version || TERMS_VERSION);
+    if (version !== TERMS_VERSION) return res.status(400).json({ error: `Current terms version is ${TERMS_VERSION}` });
+    const tenantId = req.body?.tenant_id || null;
+    const existing = await q(
+      `SELECT id FROM terms_acceptances WHERE user_id = $1 AND version = $2
+        AND tenant_id IS NOT DISTINCT FROM $3`,
+      [actorId(req), version, tenantId],
+    );
+    if (!existing.rows[0]) {
+      await q(
+        'INSERT INTO terms_acceptances (tenant_id, user_id, version, ip) VALUES ($1, $2, $3, $4)',
+        [tenantId, actorId(req), version, req.ip || null],
+      );
+      await audit(req, 'terms.accept', version);
+    }
+    res.json({ accepted: true, version });
+  }));
+
+  // ------------------------------------------------------------- Overview
+  app.get('/api/hybrid/overview', requireAuth, wrap(async (_req, res) => {
+    const counts = await q(`
+      SELECT
+        (SELECT COUNT(*)::int FROM tenants) AS tenants,
+        (SELECT COUNT(*)::int FROM directory_groups) AS groups,
+        (SELECT COUNT(*)::int FROM devices) AS devices,
+        (SELECT COUNT(*)::int FROM policies) AS policies,
+        (SELECT COUNT(*)::int FROM oidc_clients) AS oidc_clients,
+        (SELECT COUNT(*)::int FROM device_collections) AS collections,
+        (SELECT COUNT(*)::int FROM deployments) AS deployments,
+        (SELECT COUNT(*)::int FROM sync_agents) AS sync_agents,
+        (SELECT COUNT(*)::int FROM sync_conflicts WHERE status = 'open') AS open_conflicts,
+        (SELECT COUNT(*)::int FROM device_registrations) AS registrations,
+        (SELECT COUNT(*)::int FROM update_catalog) AS updates,
+        (SELECT COUNT(*)::int FROM mailboxes) AS mailboxes,
+        (SELECT COUNT(*)::int FROM nova_sites) AS sites,
+        (SELECT COUNT(*)::int FROM backup_jobs) AS backup_jobs,
+        (SELECT COUNT(*)::int FROM managed_sql_instances) AS sql_instances,
+        (SELECT COUNT(*)::int FROM stack_services) AS stack_services`);
+    res.json({
+      counts: counts.rows[0],
+      // Honest parity: control plane vs protocol/data plane, no equivalence claims.
+      parity: [
+        { row: 'AD DS -> Entra ID (directory)', state: 'partial', detail: 'Tenants/domains/OUs/users/groups/devices/roles + UPN login. No LDAP/Kerberos, conditional-access depth, or B2B yet.' },
+        { row: 'GPO -> Intune (policy)', state: 'partial', detail: 'Typed catalog, links, enforced/precedence, RSoP, agent result reporting. Apply depends on NexusRMM/NovaMDM/Nova agent reporting from real devices.' },
+        { row: 'AD FS -> federation', state: 'partial', detail: 'OIDC provider (code+PKCE, refresh rotation/reuse detection, JWKS, claims mapping). SAML: SP registry only; assertion signing not built (needs vetted XMLDSig + interop test).' },
+        { row: 'SCCM -> Configuration Manager', state: 'partial', detail: 'Collections/packages/deployments/inventory/baselines control plane; execution via NexusRMM/NovaMDM adapters when configured, results from agent reports only.' },
+        { row: 'MDT -> Autopilot', state: 'partial', detail: 'Registrations/profiles/task sequences + exact-match provisioning; imaging via ReForge. No zero-touch real-device proof yet.' },
+        { row: 'WSUS -> Nova Update', state: 'partial', detail: 'Catalog from agent reports only, approvals/rings/promotion gate, compliance reporting. No WSUS protocol compatibility.' },
+        { row: 'Exchange -> NovaMail', state: 'partial', detail: 'Domains/mailboxes/aliases/lists/quotas/legal-hold administration. SMTP/IMAP/POP3/CalDAV/CardDAV servers not built yet.' },
+        { row: 'SharePoint -> Nova Sites', state: 'partial', detail: 'Sites/members/libraries/documents/versions/lists/sharing-link registry. No real-time coauthoring (needs WOPI editor decision), no SPFx/API compatibility.' },
+        { row: 'File/OneDrive + Backup -> LightNas', state: 'unverified', detail: 'Backup targets/jobs/runs + stack registry/health. LightNas SMB shares, own backup engine and Veeam interop are unverified until tested on a real LightNas; standard SMB/NFS/S3 target model only.' },
+        { row: 'SQL -> managed SQL', state: 'partial', detail: 'PostgreSQL-first provisioning (real schemas), registry, metrics. No T-SQL/Azure SQL compatibility; MySQL/MariaDB/SQL Server not provisioned.' },
+        { row: 'SIEM/EDR -> Horus', state: 'integration', detail: 'Stack registry, first-party OIDC client registration, real health probe. Security data stays in Horus; nothing placeholder here.' },
+        { row: 'Skype -> Teams (Nexus Workspace)', state: 'integration', detail: 'Stack registry + OIDC SSO registration + health probe; chat/video stays in Nexus Workspace.' },
+        { row: 'Hybrid on-prem + cloud', state: 'partial', detail: 'Sites/sync agents with enrollment codes, idempotent queue, tombstone-capable operations, conflict queue. Unproven until an on-prem sync agent runs against it.' },
+      ],
+    });
+  }));
+
+  app.get('/api/hybrid/policy-catalog', requireAuth, (_req, res) => {
+    res.json(POLICY_CATALOG);
+  });
+
+  // ------------------------------------------------------- Group membership
+  const loadEdges = async (): Promise<GroupMemberEdge[]> => {
+    const r = await q('SELECT group_id, member_type, member_id FROM group_members');
+    return r.rows.map((row) => ({ groupId: row.group_id, memberType: row.member_type, memberId: row.member_id }));
+  };
+
+  app.post('/api/hybrid/groups/:id/members', requireAdmin, wrap(async (req, res) => {
+    const memberType = String(req.body?.member_type || '');
+    const memberId = String(req.body?.member_id || '');
+    if (!['user', 'group', 'device'].includes(memberType) || !memberId) {
+      return res.status(400).json({ error: 'member_type (user|group|device) and member_id are required' });
+    }
+    if (memberType === 'group' && wouldCreateGroupCycle(await loadEdges(), req.params.id, memberId)) {
+      return res.status(409).json({ error: 'That nesting would create a group cycle' });
+    }
+    await q(
+      `INSERT INTO group_members (group_id, member_type, member_id) VALUES ($1, $2, $3)
+       ON CONFLICT DO NOTHING`,
+      [req.params.id, memberType, memberId],
+    );
+    await audit(req, 'directory.group.member.add', req.params.id);
+    res.status(201).json({ group_id: req.params.id, member_type: memberType, member_id: memberId });
+  }));
+
+  app.delete('/api/hybrid/groups/:id/members', requireAdmin, wrap(async (req, res) => {
+    await q('DELETE FROM group_members WHERE group_id = $1 AND member_type = $2 AND member_id = $3',
+      [req.params.id, String(req.body?.member_type || ''), String(req.body?.member_id || '')]);
+    res.status(204).end();
+  }));
+
+  app.get('/api/hybrid/groups/:id/effective-members', requireAuth, wrap(async (req, res) => {
+    res.json(expandGroupMembers(await loadEdges(), req.params.id));
+  }));
+
+  // ------------------------------------------------- Effective policy (RSoP)
+  app.get('/api/hybrid/policy/effective', requireAuth, wrap(async (req, res) => {
+    const tenantId = String(req.query.tenantId || '');
+    const userId = req.query.userId ? String(req.query.userId) : null;
+    const deviceId = req.query.deviceId ? String(req.query.deviceId) : null;
+    if (!tenantId) return res.status(400).json({ error: 'tenantId is required' });
+
+    const edges = await loadEdges();
+    const groupIds = new Set<string>();
+    if (userId) groupsForPrincipal(edges, 'user', userId).forEach((g) => groupIds.add(g));
+    if (deviceId) groupsForPrincipal(edges, 'device', deviceId).forEach((g) => groupIds.add(g));
+
+    let ouChain: string[] = [];
+    const attributes: Record<string, unknown> = {};
+    const ouChainFor = async (ouId: string | null) => {
+      const chain: string[] = [];
+      let current = ouId;
+      while (current && chain.length < 32) {
+        chain.push(current);
+        const r = await q('SELECT parent_id FROM organizational_units WHERE id = $1', [current]);
+        current = r.rows[0]?.parent_id || null;
+      }
+      return chain;
+    };
+    if (deviceId) {
+      const d = await q('SELECT * FROM devices WHERE id = $1 AND tenant_id = $2', [deviceId, tenantId]);
+      if (!d.rows[0]) return res.status(404).json({ error: 'Device not found in tenant' });
+      ouChain = await ouChainFor(d.rows[0].ou_id);
+      Object.assign(attributes, d.rows[0].attributes || {}, {
+        os: d.rows[0].os, join_type: d.rows[0].join_type, hostname: d.rows[0].hostname,
+      });
+    }
+    if (userId) {
+      const u = await q('SELECT ou_id, department, job_title FROM users WHERE id = $1', [userId]);
+      if (u.rows[0]) {
+        if (!ouChain.length) ouChain = await ouChainFor(u.rows[0].ou_id);
+        attributes.department = u.rows[0].department;
+        attributes.job_title = u.rows[0].job_title;
+      }
+    }
+    const domain = await q(
+      'SELECT id FROM domains WHERE tenant_id = $1 ORDER BY is_primary DESC LIMIT 1', [tenantId]);
+    const collections = deviceId
+      ? (await q('SELECT collection_id FROM collection_members WHERE device_id = $1', [deviceId]))
+          .rows.map((r) => r.collection_id)
+      : [];
+
+    const linkRows = await q(
+      `SELECT l.*, p.name AS policy_name FROM policy_links l
+         JOIN policies p ON p.id = l.policy_id
+        WHERE p.tenant_id = $1 AND p.status = 'published'`, [tenantId]);
+    const links: PolicyLinkInput[] = [];
+    for (const row of linkRows.rows) {
+      const settings = await q('SELECT setting_key, value FROM policy_settings WHERE policy_id = $1', [row.policy_id]);
+      links.push({
+        policyId: row.policy_id,
+        policyName: row.policy_name,
+        settings: Object.fromEntries(settings.rows.map((s) => [s.setting_key, s.value])),
+        targetType: row.target_type,
+        targetId: row.target_id,
+        linkOrder: row.link_order,
+        enforced: row.enforced,
+        enabled: row.enabled,
+        securityGroupId: row.security_group_id,
+        filter: row.filter || [],
+      });
+    }
+    const effective = resolveEffectivePolicy(links, {
+      tenantId,
+      domainId: domain.rows[0]?.id || null,
+      ouChain,
+      groupIds: [...groupIds],
+      collectionIds: collections,
+      attributes,
+    });
+    res.json({ tenantId, userId, deviceId, ...effective });
+  }));
+
+  app.get('/api/hybrid/policies/:id/settings', requireAuth, wrap(async (req, res) => {
+    const r = await q('SELECT setting_key, value FROM policy_settings WHERE policy_id = $1', [req.params.id]);
+    res.json(Object.fromEntries(r.rows.map((row) => [row.setting_key, row.value])));
+  }));
+
+  app.put('/api/hybrid/policies/:id/settings', requireAdmin, wrap(async (req, res) => {
+    const settings = (req.body?.settings || {}) as Record<string, unknown>;
+    const errors = validatePolicySettings(settings);
+    if (errors.length) return res.status(400).json({ error: errors.join('; ') });
+    await q('DELETE FROM policy_settings WHERE policy_id = $1', [req.params.id]);
+    for (const [key, value] of Object.entries(settings)) {
+      await q('INSERT INTO policy_settings (policy_id, setting_key, value) VALUES ($1, $2, $3)',
+        [req.params.id, key, JSON.stringify(value)]);
+    }
+    await q('UPDATE policies SET version = version + 1, updated_at = NOW() WHERE id = $1', [req.params.id]);
+    await audit(req, 'policy.settings.update', req.params.id);
+    res.json({ policy_id: req.params.id, settings });
+  }));
+
+  // ------------------------------------------- Agent/RMM/MDM report ingestion
+  app.post('/api/hybrid/devices/:id/policy-results', requireAuth, wrap(async (req, res) => {
+    const status = String(req.body?.status || '');
+    if (!['applied', 'failed', 'not-applicable'].includes(status)) {
+      return res.status(400).json({ error: 'status must be applied|failed|not-applicable' });
+    }
+    const reported = (req.body?.reported_settings || {}) as Record<string, unknown>;
+    const r = await q(
+      `INSERT INTO policy_results (device_id, policy_id, policy_version, settings_hash, reported_settings, status, detail)
+       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
+      [req.params.id, req.body?.policy_id || null, req.body?.policy_version || null,
+       sha256Hex(JSON.stringify(reported)), JSON.stringify(reported), status, req.body?.detail || null],
+    );
+    await q('UPDATE devices SET last_seen_at = NOW(), updated_at = NOW() WHERE id = $1', [req.params.id]);
+    res.status(201).json(r.rows[0]);
+  }));
+
+  app.post('/api/hybrid/devices/:id/inventory', requireAuth, wrap(async (req, res) => {
+    const r = await q(
+      `INSERT INTO inventory_snapshots (device_id, source, hardware, software)
+       VALUES ($1, $2, $3, $4) RETURNING *`,
+      [req.params.id, String(req.body?.source || 'manual'),
+       JSON.stringify(req.body?.hardware || {}), JSON.stringify(req.body?.software || {})],
+    );
+    await q('UPDATE devices SET last_seen_at = NOW(), updated_at = NOW() WHERE id = $1', [req.params.id]);
+    res.status(201).json(r.rows[0]);
+  }));
+
+  app.post('/api/hybrid/deployments/:id/results', requireAuth, wrap(async (req, res) => {
+    const status = String(req.body?.status || '');
+    if (!['pending', 'installing', 'installed', 'failed', 'not-applicable'].includes(status)) {
+      return res.status(400).json({ error: 'Invalid deployment result status' });
+    }
+    const r = await q(
+      `INSERT INTO deployment_results (deployment_id, device_id, status, detail)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (deployment_id, device_id)
+       DO UPDATE SET status = EXCLUDED.status, detail = EXCLUDED.detail, reported_at = NOW()
+       RETURNING *`,
+      [req.params.id, req.body?.device_id, status, req.body?.detail || null],
+    );
+    res.status(201).json(r.rows[0]);
+  }));
+
+  // Device update scan report: catalog rows are created ONLY from these
+  // real agent reports (or explicit admin entry) — never invented.
+  app.post('/api/hybrid/devices/:id/updates/report', requireAuth, wrap(async (req, res) => {
+    const device = await q('SELECT tenant_id FROM devices WHERE id = $1', [req.params.id]);
+    if (!device.rows[0]) return res.status(404).json({ error: 'Device not found' });
+    const updates = Array.isArray(req.body?.updates) ? req.body.updates : [];
+    let recorded = 0;
+    for (const u of updates) {
+      if (!u?.external_id || !u?.title) continue;
+      const cat = await q(
+        `INSERT INTO update_catalog (tenant_id, external_id, title, product, classification, severity, reboot_required, source)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'agent-report')
+         ON CONFLICT (tenant_id, external_id) DO UPDATE SET title = EXCLUDED.title
+         RETURNING id`,
+        [device.rows[0].tenant_id, String(u.external_id), String(u.title), u.product || null,
+         ['security', 'critical', 'feature', 'driver', 'definition'].includes(u.classification) ? u.classification : 'security',
+         u.severity || null, Boolean(u.reboot_required)],
+      );
+      const state = ['needed', 'approved', 'installing', 'installed', 'failed', 'declined'].includes(u.state) ? u.state : 'needed';
+      await q(
+        `INSERT INTO device_updates (device_id, update_id, state, error_code, reported_at)
+         VALUES ($1, $2, $3, $4, NOW())
+         ON CONFLICT (device_id, update_id)
+         DO UPDATE SET state = EXCLUDED.state, error_code = EXCLUDED.error_code, reported_at = NOW()`,
+        [req.params.id, cat.rows[0].id, state, u.error_code || null],
+      );
+      recorded += 1;
+    }
+    await q('UPDATE devices SET last_seen_at = NOW(), updated_at = NOW() WHERE id = $1', [req.params.id]);
+    res.json({ recorded });
+  }));
+
+  app.get('/api/hybrid/updates/compliance', requireAuth, wrap(async (req, res) => {
+    const tenantId = String(req.query.tenantId || '');
+    const r = await q(
+      `SELECT du.state, COUNT(*)::int AS count FROM device_updates du
+         JOIN devices d ON d.id = du.device_id
+        WHERE ($1 = '' OR d.tenant_id::text = $1) GROUP BY du.state`, [tenantId]);
+    const stale = await q(
+      `SELECT COUNT(*)::int AS count FROM devices
+        WHERE ($1 = '' OR tenant_id::text = $1)
+          AND (last_seen_at IS NULL OR last_seen_at < NOW() - INTERVAL '14 days')`, [tenantId]);
+    res.json({
+      byState: Object.fromEntries(r.rows.map((row) => [row.state, row.count])),
+      staleDevices14d: stale.rows[0].count,
+      note: 'Devices that never reported are stale/unknown, never counted compliant.',
+    });
+  }));
+
+  app.get('/api/hybrid/updates/ring-gate', requireAuth, wrap(async (req, res) => {
+    const collectionId = String(req.query.collectionId || '');
+    if (!collectionId) return res.status(400).json({ error: 'collectionId is required' });
+    const r = await q(
+      `SELECT du.state FROM device_updates du
+         JOIN collection_members cm ON cm.device_id = du.device_id
+        WHERE cm.collection_id = $1`, [collectionId]);
+    res.json(ringPromotionGate(r.rows, Number(req.query.maxFailureRate || 0.1)));
+  }));
+
+  app.post('/api/hybrid/device-collections/:id/recompute', requireAdmin, wrap(async (req, res) => {
+    const col = await q('SELECT * FROM device_collections WHERE id = $1', [req.params.id]);
+    if (!col.rows[0]) return res.status(404).json({ error: 'Collection not found' });
+    const devices = await q('SELECT * FROM devices WHERE tenant_id = $1', [col.rows[0].tenant_id]);
+    await q(`DELETE FROM collection_members WHERE collection_id = $1 AND source = 'dynamic'`, [req.params.id]);
+    let members = 0;
+    for (const d of devices.rows) {
+      const attrs = { ...(d.attributes || {}), os: d.os, os_version: d.os_version, join_type: d.join_type, hostname: d.hostname, compliance_state: d.compliance_state };
+      if (deviceMatchesCollection(col.rows[0].rule, attrs)) {
+        await q(
+          `INSERT INTO collection_members (collection_id, device_id, source) VALUES ($1, $2, 'dynamic')
+           ON CONFLICT DO NOTHING`, [req.params.id, d.id]);
+        members += 1;
+      }
+    }
+    res.json({ collection_id: req.params.id, dynamicMembers: members });
+  }));
+
+  app.get('/api/hybrid/devices/:id/compliance', requireAuth, wrap(async (req, res) => {
+    const baselineId = String(req.query.baselineId || '');
+    if (!baselineId) return res.status(400).json({ error: 'baselineId is required' });
+    const items = await q('SELECT setting_key, expected FROM baseline_items WHERE baseline_id = $1', [baselineId]);
+    const latest = await q(
+      'SELECT reported_settings, reported_at FROM policy_results WHERE device_id = $1 ORDER BY reported_at DESC LIMIT 1',
+      [req.params.id]);
+    const result = evaluateCompliance(
+      items.rows.map((r) => ({ settingKey: r.setting_key, expected: r.expected })),
+      latest.rows[0]?.reported_settings || null,
+    );
+    await q('UPDATE devices SET compliance_state = $2, updated_at = NOW() WHERE id = $1',
+      [req.params.id, result.state]);
+    res.json({ deviceId: req.params.id, baselineId, lastReportAt: latest.rows[0]?.reported_at || null, ...result });
+  }));
+
+  app.post('/api/hybrid/compliance-baselines/:id/items', requireAdmin, wrap(async (req, res) => {
+    const items = Array.isArray(req.body?.items) ? req.body.items : [];
+    for (const item of items) {
+      if (!POLICY_CATALOG[item?.setting_key]) {
+        return res.status(400).json({ error: `Unknown setting_key: ${item?.setting_key}` });
+      }
+      await q(
+        `INSERT INTO baseline_items (baseline_id, setting_key, expected) VALUES ($1, $2, $3)
+         ON CONFLICT (baseline_id, setting_key) DO UPDATE SET expected = EXCLUDED.expected`,
+        [req.params.id, item.setting_key, JSON.stringify(item.expected)],
+      );
+    }
+    res.json({ baseline_id: req.params.id, items: items.length });
+  }));
+
+  // ------------------------------------------------------------- Provisioning
+  app.post('/api/hybrid/provisioning/match', requireAuth, wrap(async (req, res) => {
+    const tenantId = String(req.body?.tenant_id || '');
+    const regs = await q(
+      `SELECT r.*, p.name AS profile_name, p.join_type, p.naming_template
+         FROM device_registrations r
+         LEFT JOIN provisioning_profiles p ON p.id = r.profile_id
+        WHERE ($1 = '' OR r.tenant_id::text = $1)`, [tenantId]);
+    const match = matchProvisioningRegistration(
+      regs.rows.map((r) => ({ ...r, hardwareHash: r.hardware_hash })),
+      req.body?.serial || null,
+      req.body?.hardware_hash || null,
+    );
+    if (!match) {
+      return res.status(404).json({ error: 'Device is not registered for provisioning; not auto-provisioning.' });
+    }
+    res.json({ registration: match });
+  }));
+
+  app.post('/api/hybrid/provisioning/runs', requireAuth, wrap(async (req, res) => {
+    const r = await q(
+      `INSERT INTO provisioning_runs (registration_id, sequence_id) VALUES ($1, $2) RETURNING *`,
+      [req.body?.registration_id, req.body?.sequence_id || null]);
+    await q(`UPDATE device_registrations SET status = 'provisioning' WHERE id = $1`, [req.body?.registration_id]);
+    res.status(201).json(r.rows[0]);
+  }));
+
+  app.post('/api/hybrid/provisioning/runs/:id/report', requireAuth, wrap(async (req, res) => {
+    const status = ['running', 'succeeded', 'failed'].includes(req.body?.status) ? req.body.status : 'running';
+    const r = await q(
+      `UPDATE provisioning_runs
+          SET status = $2, current_step = $3, step_results = $4, error = $5,
+              finished_at = CASE WHEN $2 IN ('succeeded','failed') THEN NOW() ELSE finished_at END
+        WHERE id = $1 RETURNING *`,
+      [req.params.id, status, Number(req.body?.current_step || 0),
+       JSON.stringify(req.body?.step_results || []), req.body?.error || null]);
+    if (!r.rows[0]) return res.status(404).json({ error: 'Provisioning run not found' });
+    if (status !== 'running') {
+      await q('UPDATE device_registrations SET status = $2 WHERE id = $1',
+        [r.rows[0].registration_id, status === 'succeeded' ? 'provisioned' : 'failed']);
+    }
+    res.json(r.rows[0]);
+  }));
+
+  // --------------------------------------------------------------- Hybrid sync
+  app.post('/api/hybrid/sync/enroll', wrap(async (req, res) => {
+    const agentId = String(req.body?.agent_id || '');
+    const code = String(req.body?.enrollment_code || '');
+    const agent = await q('SELECT * FROM sync_agents WHERE id = $1', [agentId]);
+    const row = agent.rows[0];
+    if (!row || !row.enrollment_code_hash || row.enrollment_code_hash !== sha256Hex(code)
+        || (row.enrollment_expires_at && new Date(row.enrollment_expires_at) < new Date())) {
+      return res.status(401).json({ error: 'Invalid or expired enrollment code' });
+    }
+    const agentKey = randomToken(32);
+    await q(
+      `UPDATE sync_agents SET key_hash = $2, enrollment_code_hash = NULL,
+              status = 'online', last_seen_at = NOW() WHERE id = $1`,
+      [agentId, sha256Hex(agentKey)]);
+    res.json({ agent_id: agentId, agent_key: agentKey, note: 'Store this key now; it is shown once.' });
+  }));
+
+  const requireSyncAgent = async (req: Request, res: Response): Promise<any | null> => {
+    const agentId = String(req.header('x-sync-agent-id') || '');
+    const key = String(req.header('x-sync-agent-key') || '');
+    const agent = await q('SELECT * FROM sync_agents WHERE id = $1', [agentId]);
+    const row = agent.rows[0];
+    if (!row || row.status === 'revoked' || !row.key_hash || row.key_hash !== sha256Hex(key)) {
+      res.status(401).json({ error: 'Sync agent authentication failed' });
+      return null;
+    }
+    await q(`UPDATE sync_agents SET status = 'online', last_seen_at = NOW() WHERE id = $1`, [agentId]);
+    return row;
+  };
+
+  app.post('/api/hybrid/sync/push', wrap(async (req, res) => {
+    const agent = await requireSyncAgent(req, res);
+    if (!agent) return;
+    const messages = Array.isArray(req.body?.messages) ? req.body.messages : [];
+    const results: unknown[] = [];
+    for (const m of messages) {
+      if (!m?.idempotency_key || !m?.entity_type) {
+        results.push({ error: 'idempotency_key and entity_type are required' });
+        continue;
+      }
+      const inserted = await q(
+        `INSERT INTO sync_queue (agent_id, direction, entity_type, entity_id, operation, payload, entity_version, idempotency_key, status)
+         VALUES ($1, 'inbound', $2, $3, $4, $5, $6, $7, 'acked')
+         ON CONFLICT (idempotency_key) DO NOTHING RETURNING id`,
+        [agent.id, String(m.entity_type), m.entity_id || null,
+         ['upsert', 'delete', 'command', 'report'].includes(m.operation) ? m.operation : 'report',
+         JSON.stringify(m.payload || {}), Number(m.entity_version || 1), String(m.idempotency_key)]);
+      if (!inserted.rows[0]) {
+        results.push({ idempotency_key: m.idempotency_key, duplicate: true });
+        continue;
+      }
+      // Per-attribute conflict detection when the agent sends base/local/remote.
+      let conflicts = 0;
+      if (m.payload?.base && m.payload?.local && m.payload?.remote) {
+        const found = detectSyncConflicts(m.payload.base, m.payload.local, m.payload.remote);
+        for (const c of found.conflicts) {
+          await q(
+            `INSERT INTO sync_conflicts (entity_type, entity_id, attribute, base_value, local_value, remote_value)
+             VALUES ($1, $2, $3, $4, $5, $6)`,
+            [String(m.entity_type), String(m.entity_id || ''), c.attribute,
+             JSON.stringify(c.base), JSON.stringify(c.local), JSON.stringify(c.remote)]);
+          conflicts += 1;
+        }
+      }
+      results.push({ idempotency_key: m.idempotency_key, accepted: true, conflicts });
+    }
+    res.json({ results });
+  }));
+
+  app.get('/api/hybrid/sync/pull', wrap(async (req, res) => {
+    const agent = await requireSyncAgent(req, res);
+    if (!agent) return;
+    const r = await q(
+      `SELECT * FROM sync_queue WHERE agent_id = $1 AND direction = 'outbound' AND status = 'queued'
+        ORDER BY created_at ASC LIMIT 200`, [agent.id]);
+    res.json({ messages: r.rows });
+  }));
+
+  app.post('/api/hybrid/sync/ack', wrap(async (req, res) => {
+    const agent = await requireSyncAgent(req, res);
+    if (!agent) return;
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids : [];
+    if (ids.length) {
+      await q(
+        `UPDATE sync_queue SET status = 'acked', acked_at = NOW()
+          WHERE agent_id = $1 AND id = ANY($2::uuid[])`, [agent.id, ids]);
+    }
+    res.json({ acked: ids.length });
+  }));
+
+  app.get('/api/hybrid/sync/status', requireAuth, wrap(async (_req, res) => {
+    const r = await q(
+      `SELECT status, COUNT(*)::int AS count, MIN(created_at) AS oldest
+         FROM sync_queue WHERE status = 'queued' GROUP BY status`);
+    const agents = await q('SELECT id, name, status, last_seen_at, version FROM sync_agents ORDER BY created_at');
+    res.json({ queued: r.rows, agents: agents.rows });
+  }));
+
+  // ------------------------------------------------------------ Stack services
+  app.post('/api/hybrid/stack-services/:id/health-check', requireAdmin, wrap(async (req, res) => {
+    const svc = await q('SELECT * FROM stack_services WHERE id = $1', [req.params.id]);
+    const row = svc.rows[0];
+    if (!row) return res.status(404).json({ error: 'Stack service not found' });
+    if (!row.base_url) {
+      const updated = await q(
+        `UPDATE stack_services SET status = 'not-configured', last_health_at = NOW(),
+                health_detail = $2, updated_at = NOW() WHERE id = $1 RETURNING *`,
+        [row.id, JSON.stringify({ error: 'No base_url configured' })]);
+      return res.json(updated.rows[0]);
+    }
+    let url: URL;
+    try {
+      url = new URL(row.health_path || '/api/health', row.base_url);
+      if (!['http:', 'https:'].includes(url.protocol)) throw new Error('protocol');
+    } catch {
+      return res.status(400).json({ error: 'base_url must be a valid http(s) URL' });
+    }
+    let status = 'offline';
+    let detail: Record<string, unknown> = {};
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      const response = await fetch(url, { signal: controller.signal });
+      clearTimeout(timer);
+      const text = (await response.text()).slice(0, 2000);
+      let parsed: unknown = null;
+      try { parsed = JSON.parse(text); } catch { /* non-JSON health body */ }
+      status = response.ok ? 'online' : 'degraded';
+      detail = { httpStatus: response.status, body: parsed ?? text };
+    } catch (error) {
+      detail = { error: error instanceof Error ? error.message : 'unreachable' };
+    }
+    const capabilities = (detail.body as any)?.capabilities;
+    const updated = await q(
+      `UPDATE stack_services SET status = $2, last_health_at = NOW(), health_detail = $3,
+              capabilities = CASE WHEN $4::jsonb IS NULL THEN capabilities ELSE $4::jsonb END,
+              updated_at = NOW() WHERE id = $1 RETURNING *`,
+      [row.id, status, JSON.stringify(detail), capabilities ? JSON.stringify(capabilities) : null]);
+    res.json(updated.rows[0]);
+  }));
+
+  // LightNas SMB / backup / Veeam verification: only what the service itself
+  // reports in its health payload counts; everything else is "unverified".
+  app.get('/api/hybrid/lightnas/verify', requireAuth, wrap(async (_req, res) => {
+    const r = await q(
+      `SELECT * FROM stack_services WHERE kind = 'lightnas' ORDER BY created_at DESC LIMIT 1`);
+    const row = r.rows[0];
+    if (!row || !row.base_url) {
+      return res.json({
+        configured: false, smb: 'unverified', backupEngine: 'unverified',
+        veeam: 'unverified', nfs: 'unverified', s3: 'unverified',
+        note: 'No LightNas stack service configured. SMB/backup/Veeam state is unverified, not assumed.',
+      });
+    }
+    const caps = row.capabilities || {};
+    const pick = (key: string) => (caps[key] === true ? 'reported-present' : caps[key] === false ? 'reported-absent' : 'unverified');
+    res.json({
+      configured: true, status: row.status, lastHealthAt: row.last_health_at,
+      smb: pick('smb'), backupEngine: pick('backup'), veeam: pick('veeam'),
+      nfs: pick('nfs'), s3: pick('s3'),
+      note: 'Values come only from the LightNas health payload; "unverified" means it did not report that capability. Veeam native API integration is not claimed; standard SMB/NFS/S3 repository targets are the supported model.',
+    });
+  }));
+
+  app.get('/api/hybrid/mail/status', requireAuth, wrap(async (_req, res) => {
+    const counts = await q(`
+      SELECT (SELECT COUNT(*)::int FROM mail_domains) AS domains,
+             (SELECT COUNT(*)::int FROM mailboxes) AS mailboxes,
+             (SELECT COUNT(*)::int FROM distribution_lists) AS lists`);
+    res.json({
+      ...counts.rows[0],
+      protocols: {
+        smtpReceive: 'not-built', smtpSubmission: 'not-built', imap: 'not-built',
+        pop3: 'not-built', caldav: 'not-built', carddav: 'not-built',
+        activesync: 'not-claimed', mapi: 'not-claimed', ews: 'not-claimed',
+      },
+      note: 'NovaMail administration (domains/mailboxes/aliases/lists/quotas/legal hold) is real. Mail protocol servers are not built yet; no Exchange equivalence is claimed.',
+    });
+  }));
+
+  app.get('/api/hybrid/saml/status', requireAuth, wrap(async (_req, res) => {
+    const r = await q('SELECT COUNT(*)::int AS count FROM saml_service_providers');
+    res.json({
+      registeredServiceProviders: r.rows[0].count,
+      sso: 'not-built',
+      note: 'SAML SP registry is real; assertion signing is not built. It requires a vetted XMLDSig library and interop testing — hand-rolled XML signing will not be shipped. Use OIDC federation meanwhile.',
+    });
+  }));
+
+  // -------------------------------------------------------------- Managed SQL
+  app.get('/api/hybrid/managed-sql', requireAuth, wrap(async (_req, res) => {
+    const r = await q('SELECT * FROM managed_sql_instances ORDER BY created_at DESC');
+    res.json(r.rows);
+  }));
+
+  app.post('/api/hybrid/managed-sql', requireAdmin, wrap(async (req, res) => {
+    const engine = String(req.body?.engine || 'postgresql');
+    if (engine !== 'postgresql') {
+      return res.status(501).json({
+        error: `Managed ${engine} provisioning is not built yet. PostgreSQL is the supported engine; SQL Server would need a licensed image supplied by the operator. No T-SQL/Azure SQL compatibility is claimed.`,
+      });
+    }
+    const name = String(req.body?.name || '').trim();
+    if (!name) return res.status(400).json({ error: 'name is required' });
+    const id = crypto.randomUUID();
+    const schema = `nova_sql_${id.replace(/-/g, '').slice(0, 24)}`;
+    await q(`CREATE SCHEMA "${schema}"`);
+    const version = await q('SHOW server_version');
+    const r = await q(
+      `INSERT INTO managed_sql_instances
+         (id, tenant_id, name, engine, version, size_tier, storage_gb, status, endpoint, port, schema_name, ha_mode, backup_policy, firewall_rules)
+       VALUES ($1, $2, $3, 'postgresql', $4, $5, $6, 'running', '127.0.0.1', 5432, $7, 'single', $8, $9)
+       RETURNING *`,
+      [id, req.body?.tenant_id || null, name, String(version.rows[0]?.server_version || ''),
+       String(req.body?.size_tier || 'single'), Number(req.body?.storage_gb || 20), schema,
+       JSON.stringify(req.body?.backup_policy || { snapshots: 'manual' }),
+       JSON.stringify(req.body?.firewall_rules || [])]);
+    await audit(req, 'managed-sql.create', id);
+    res.status(201).json({
+      ...r.rows[0],
+      note: 'Single-node PostgreSQL schema on this NovaCloud database. HA is single (no replica) unless a standby is separately provisioned and failover-tested.',
+    });
+  }));
+
+  app.get('/api/hybrid/managed-sql/:id/metrics', requireAuth, wrap(async (req, res) => {
+    const inst = await q('SELECT * FROM managed_sql_instances WHERE id = $1', [req.params.id]);
+    if (!inst.rows[0]) return res.status(404).json({ error: 'Instance not found' });
+    const schema = String(inst.rows[0].schema_name || '');
+    const size = await q(
+      `SELECT COALESCE(SUM(pg_total_relation_size(quote_ident(schemaname) || '.' || quote_ident(tablename))), 0)::bigint AS bytes,
+              COUNT(*)::int AS tables
+         FROM pg_tables WHERE schemaname = $1`, [schema]);
+    const conns = await q(
+      `SELECT COUNT(*)::int AS connections FROM pg_stat_activity WHERE datname = current_database()`);
+    res.json({
+      instanceId: req.params.id, schema,
+      storageBytes: Number(size.rows[0].bytes), tables: size.rows[0].tables,
+      databaseConnections: conns.rows[0].connections,
+      haMode: inst.rows[0].ha_mode,
+    });
+  }));
+
+  // ------------------------------------------------- Secrets issued exactly once
+  app.post('/api/hybrid/service-accounts/:id/api-keys', requireAdmin, wrap(async (req, res) => {
+    const key = `nova_${randomToken(32)}`;
+    const r = await q(
+      `INSERT INTO api_keys (service_account_id, key_hash, scopes, expires_at)
+       VALUES ($1, $2, $3, $4) RETURNING id, scopes, expires_at, created_at`,
+      [req.params.id, sha256Hex(key), req.body?.scopes || [], req.body?.expires_at || null]);
+    await audit(req, 'api-key.create', req.params.id);
+    res.status(201).json({ ...r.rows[0], api_key: key, note: 'Shown once; only its hash is stored.' });
+  }));
+
+  app.post('/api/hybrid/sharing-links', requireAdmin, wrap(async (req, res) => {
+    const token = randomToken(32);
+    const r = await q(
+      `INSERT INTO sharing_links (object_type, object_id, token_hash, access, expires_at, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6) RETURNING id, object_type, object_id, access, expires_at`,
+      [String(req.body?.object_type || ''), req.body?.object_id,
+       sha256Hex(token), req.body?.access === 'edit' ? 'edit' : 'view',
+       req.body?.expires_at || null, actorId(req)]);
+    res.status(201).json({ ...r.rows[0], token, note: 'Shown once; only its hash is stored.' });
+  }));
+
+  // ------------------------------------------------------------------- OIDC
+  const encryptPrivateKey = (pem: string): string => {
+    const key = crypto.createHash('sha256').update(String(process.env.SESSION_SECRET || '')).digest();
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+    const data = Buffer.concat([cipher.update(pem, 'utf8'), cipher.final()]);
+    return [iv, cipher.getAuthTag(), data].map((b) => b.toString('base64url')).join('.');
+  };
+  const decryptPrivateKey = (stored: string): string => {
+    const [iv, tag, data] = stored.split('.').map((p) => Buffer.from(p, 'base64url'));
+    const key = crypto.createHash('sha256').update(String(process.env.SESSION_SECRET || '')).digest();
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
+  };
+
+  async function signingKey(): Promise<{ kid: string; publicKeyPem: string; privateKeyPem: string }> {
+    const existing = await q(
+      'SELECT * FROM oidc_signing_keys WHERE retired_at IS NULL ORDER BY created_at DESC LIMIT 1');
+    if (existing.rows[0]) {
+      return {
+        kid: existing.rows[0].kid,
+        publicKeyPem: existing.rows[0].public_key_pem,
+        privateKeyPem: decryptPrivateKey(existing.rows[0].private_key_encrypted),
+      };
+    }
+    const { publicKeyPem, privateKeyPem } = generateRsaKeyPair();
+    const kid = crypto.randomUUID();
+    await q(
+      'INSERT INTO oidc_signing_keys (kid, public_key_pem, private_key_encrypted) VALUES ($1, $2, $3)',
+      [kid, publicKeyPem, encryptPrivateKey(privateKeyPem)]);
+    return { kid, publicKeyPem, privateKeyPem };
+  }
+
+  const issuerFor = (req: Request): string =>
+    String(process.env.NOVA_PUBLIC_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
+
+  app.get('/.well-known/openid-configuration', wrap(async (req, res) => {
+    const issuer = issuerFor(req);
+    res.json({
+      issuer,
+      authorization_endpoint: `${issuer}/oauth2/authorize`,
+      token_endpoint: `${issuer}/oauth2/token`,
+      userinfo_endpoint: `${issuer}/oauth2/userinfo`,
+      jwks_uri: `${issuer}/oauth2/jwks`,
+      end_session_endpoint: `${issuer}/oauth2/end-session`,
+      response_types_supported: ['code'],
+      grant_types_supported: ['authorization_code', 'refresh_token', 'client_credentials'],
+      code_challenge_methods_supported: ['S256'],
+      id_token_signing_alg_values_supported: ['RS256'],
+      scopes_supported: ['openid', 'profile', 'email', 'groups', 'roles'],
+      subject_types_supported: ['public'],
+      token_endpoint_auth_methods_supported: ['client_secret_basic', 'client_secret_post', 'none'],
+    });
+  }));
+
+  app.get('/oauth2/jwks', wrap(async (_req, res) => {
+    await signingKey(); // ensure a key exists for verifiers
+    const keys = await q('SELECT kid, public_key_pem FROM oidc_signing_keys ORDER BY created_at DESC');
+    res.json({ keys: keys.rows.map((k) => jwkFromPublicKey(k.public_key_pem, k.kid)) });
+  }));
+
+  app.get('/oauth2/authorize', wrap(async (req, res) => {
+    const userId = (req as any).session?.userId;
+    if (!userId) return res.redirect(302, `/?returnTo=${encodeURIComponent(req.originalUrl)}`);
+    const clientId = String(req.query.client_id || '');
+    const redirectUri = String(req.query.redirect_uri || '');
+    const client = await q('SELECT * FROM oidc_clients WHERE client_id = $1', [clientId]);
+    const row = client.rows[0];
+    if (!row) return res.status(400).json({ error: 'invalid_client' });
+    if (!row.redirect_uris.includes(redirectUri)) {
+      return res.status(400).json({ error: 'invalid_redirect_uri' });
+    }
+    if (String(req.query.response_type || '') !== 'code') {
+      return res.status(400).json({ error: 'unsupported_response_type' });
+    }
+    const challenge = req.query.code_challenge ? String(req.query.code_challenge) : null;
+    if (!row.client_secret_hash && !challenge) {
+      return res.status(400).json({ error: 'PKCE code_challenge is required for public clients' });
+    }
+    if (challenge && String(req.query.code_challenge_method || 'S256') !== 'S256') {
+      return res.status(400).json({ error: 'Only S256 code_challenge_method is supported' });
+    }
+    const code = randomToken(32);
+    await q(
+      `INSERT INTO oauth_codes (code_hash, client_id, user_id, redirect_uri, scope, nonce, code_challenge, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, NOW() + INTERVAL '60 seconds')`,
+      [sha256Hex(code), clientId, userId, redirectUri,
+       String(req.query.scope || 'openid'), req.query.nonce ? String(req.query.nonce) : null, challenge]);
+    const target = new URL(redirectUri);
+    target.searchParams.set('code', code);
+    if (req.query.state) target.searchParams.set('state', String(req.query.state));
+    res.redirect(302, target.toString());
+  }));
+
+  async function claimsForUser(userId: string, tenantId: string | null): Promise<Record<string, unknown>> {
+    const user = await q(
+      'SELECT id, email, display_name, role, upn, tenant_id, department, job_title FROM users WHERE id = $1',
+      [userId]);
+    const row = user.rows[0];
+    if (!row) return {};
+    const edges = await loadEdges();
+    const groupIds = groupsForPrincipal(edges, 'user', userId);
+    const groupNames = groupIds.length
+      ? (await q('SELECT name FROM directory_groups WHERE id = ANY($1::uuid[])', [groupIds])).rows.map((r) => r.name)
+      : [];
+    return {
+      sub: row.id,
+      email: row.email,
+      name: row.display_name,
+      upn: row.upn || row.email,
+      tenant_id: tenantId || row.tenant_id,
+      department: row.department,
+      job_title: row.job_title,
+      groups: groupNames,
+      roles: [row.role],
+    };
+  }
+
+  async function issueTokens(
+    req: Request, client: any, userId: string, scope: string, nonce: string | null,
+    familyId: string = crypto.randomUUID(),
+  ): Promise<Record<string, unknown>> {
+    const { kid, privateKeyPem } = await signingKey();
+    const issuer = issuerFor(req);
+    const now = Math.floor(Date.now() / 1000);
+    const claims = mapClaims(await claimsForUser(userId, client.tenant_id), client.claims_mapping);
+    const idToken = signJwtRs256(
+      { iss: issuer, aud: client.client_id, iat: now, exp: now + 3600, nonce: nonce || undefined, ...claims },
+      privateKeyPem, kid);
+    const accessToken = signJwtRs256(
+      { iss: issuer, aud: client.client_id, sub: userId, scope, iat: now, exp: now + 900, token_use: 'access' },
+      privateKeyPem, kid);
+    const refreshToken = randomToken(32);
+    await q(
+      `INSERT INTO oauth_refresh_tokens (token_hash, family_id, client_id, user_id, scope, expires_at)
+       VALUES ($1, $2, $3, $4, $5, NOW() + INTERVAL '30 days')`,
+      [sha256Hex(refreshToken), familyId, client.client_id, userId, scope]);
+    return {
+      access_token: accessToken, id_token: idToken, refresh_token: refreshToken,
+      token_type: 'Bearer', expires_in: 900, scope,
+    };
+  }
+
+  const clientFromRequest = async (req: Request): Promise<any | null> => {
+    let clientId = String(req.body?.client_id || '');
+    let secret = String(req.body?.client_secret || '');
+    const basic = String(req.header('authorization') || '');
+    if (basic.startsWith('Basic ')) {
+      const [id, sec] = Buffer.from(basic.slice(6), 'base64').toString('utf8').split(':');
+      clientId = decodeURIComponent(id || '');
+      secret = decodeURIComponent(sec || '');
+    }
+    const client = await q('SELECT * FROM oidc_clients WHERE client_id = $1', [clientId]);
+    const row = client.rows[0];
+    if (!row) return null;
+    if (row.client_secret_hash && row.client_secret_hash !== sha256Hex(secret)) return null;
+    return row;
+  };
+
+  app.post('/oauth2/token', wrap(async (req, res) => {
+    const grant = String(req.body?.grant_type || '');
+    const client = await clientFromRequest(req);
+    if (!client) return res.status(401).json({ error: 'invalid_client' });
+
+    if (grant === 'authorization_code') {
+      const codeHash = sha256Hex(String(req.body?.code || ''));
+      const found = await q('SELECT * FROM oauth_codes WHERE code_hash = $1', [codeHash]);
+      const row = found.rows[0];
+      if (!row || row.client_id !== client.client_id || row.used_at
+          || new Date(row.expires_at) < new Date()
+          || row.redirect_uri !== String(req.body?.redirect_uri || '')) {
+        return res.status(400).json({ error: 'invalid_grant' });
+      }
+      if (row.code_challenge && !pkceVerify(String(req.body?.code_verifier || ''), row.code_challenge)) {
+        return res.status(400).json({ error: 'invalid_grant', error_description: 'PKCE verification failed' });
+      }
+      await q('UPDATE oauth_codes SET used_at = NOW() WHERE code_hash = $1', [codeHash]);
+      return res.json(await issueTokens(req, client, row.user_id, row.scope, row.nonce));
+    }
+
+    if (grant === 'refresh_token') {
+      const tokenHash = sha256Hex(String(req.body?.refresh_token || ''));
+      const found = await q('SELECT * FROM oauth_refresh_tokens WHERE token_hash = $1', [tokenHash]);
+      const row = found.rows[0];
+      if (!row || row.client_id !== client.client_id) {
+        return res.status(400).json({ error: 'invalid_grant' });
+      }
+      if (row.revoked_at) {
+        // Reuse of a rotated token: revoke the whole family.
+        await q('UPDATE oauth_refresh_tokens SET revoked_at = NOW() WHERE family_id = $1 AND revoked_at IS NULL',
+          [row.family_id]);
+        return res.status(400).json({ error: 'invalid_grant', error_description: 'Refresh token reuse detected; family revoked' });
+      }
+      if (new Date(row.expires_at) < new Date()) {
+        return res.status(400).json({ error: 'invalid_grant', error_description: 'Refresh token expired' });
+      }
+      await q('UPDATE oauth_refresh_tokens SET revoked_at = NOW() WHERE token_hash = $1', [tokenHash]);
+      return res.json(await issueTokens(req, client, row.user_id, row.scope, null, row.family_id));
+    }
+
+    if (grant === 'client_credentials') {
+      if (!client.client_secret_hash) {
+        return res.status(400).json({ error: 'client_credentials requires a confidential client' });
+      }
+      const { kid, privateKeyPem } = await signingKey();
+      const now = Math.floor(Date.now() / 1000);
+      const accessToken = signJwtRs256(
+        { iss: issuerFor(req), aud: client.client_id, sub: client.client_id,
+          scope: String(req.body?.scope || ''), iat: now, exp: now + 900, token_use: 'access' },
+        privateKeyPem, kid);
+      return res.json({ access_token: accessToken, token_type: 'Bearer', expires_in: 900 });
+    }
+
+    res.status(400).json({ error: 'unsupported_grant_type' });
+  }));
+
+  app.get('/oauth2/userinfo', wrap(async (req, res) => {
+    const bearer = String(req.header('authorization') || '').replace(/^Bearer\s+/i, '');
+    const keys = await q('SELECT public_key_pem FROM oidc_signing_keys ORDER BY created_at DESC');
+    let payload: Record<string, unknown> | undefined;
+    for (const k of keys.rows) {
+      const verified = verifyJwtRs256(bearer, k.public_key_pem);
+      if (verified.valid) { payload = verified.payload; break; }
+    }
+    if (!payload) return res.status(401).json({ error: 'invalid_token' });
+    const client = await q('SELECT * FROM oidc_clients WHERE client_id = $1', [String(payload.aud || '')]);
+    const claims = mapClaims(
+      await claimsForUser(String(payload.sub), client.rows[0]?.tenant_id || null),
+      client.rows[0]?.claims_mapping);
+    res.json(claims);
+  }));
+
+  app.post('/oauth2/end-session', (req, res) => {
+    (req as any).session?.destroy(() => res.status(204).end());
+  });
+
+  // ---------------------------------------------------------- Generic CRUD
+  app.get('/api/hybrid/:entity', requireAuth, wrap(async (req, res) => {
+    const def = ENTITIES[req.params.entity];
+    if (!def) return res.status(404).json({ error: 'Unknown entity' });
+    const tenantId = req.query.tenantId ? String(req.query.tenantId) : null;
+    const rows = def.tenantColumn && tenantId
+      ? await q(`SELECT * FROM ${def.table} WHERE ${def.tenantColumn} = $1 ORDER BY created_at DESC LIMIT 500`, [tenantId])
+      : await q(`SELECT * FROM ${def.table} ORDER BY created_at DESC LIMIT 500`);
+    // Never leak stored secret hashes.
+    res.json(rows.rows.map(({ client_secret_hash, key_hash, enrollment_code_hash, token_hash, password_hash, ...rest }: any) => rest));
+  }));
+
+  app.post('/api/hybrid/:entity', requireAdmin, wrap(async (req, res) => {
+    const def = ENTITIES[req.params.entity];
+    if (!def) return res.status(404).json({ error: 'Unknown entity' });
+    const values = pickColumns(def, req.body || {});
+    const extra: Record<string, unknown> = {};
+
+    if (req.params.entity === 'tenants') {
+      const accepted = await q(
+        'SELECT id FROM terms_acceptances WHERE user_id = $1 AND version = $2',
+        [actorId(req), TERMS_VERSION]);
+      if (!accepted.rows[0]) {
+        return res.status(403).json({
+          error: `Terms version ${TERMS_VERSION} must be accepted before creating a tenant (POST /api/terms/accept).`,
+        });
+      }
+    }
+    if (req.params.entity === 'task-sequences') {
+      const errors = validateTaskSequence(values.steps);
+      if (errors.length) return res.status(400).json({ error: errors.join('; ') });
+    }
+    if (req.params.entity === 'oidc-clients') {
+      values.client_id = String(req.body?.client_id || `nova-${randomToken(12)}`);
+      if (req.body?.confidential !== false) {
+        const secret = randomToken(32);
+        values.client_secret_hash = sha256Hex(secret);
+        extra.client_secret = secret;
+      }
+      extra.client_id = values.client_id;
+    }
+    if (req.params.entity === 'sync-agents') {
+      const code = randomToken(18);
+      values.enrollment_code_hash = sha256Hex(code);
+      values.enrollment_expires_at = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
+      extra.enrollment_code = code;
+    }
+    if (req.params.entity === 'domains' && !values.verification_token) {
+      values.verification_token = `nova-verify-${randomToken(12)}`;
+      extra.verification_token = values.verification_token;
+      extra.verification_note = 'Publish this as a DNS TXT record, then mark verified_at. NovaCloud does not claim verification it has not checked.';
+    }
+
+    const columns = Object.keys(values);
+    if (!columns.length) return res.status(400).json({ error: 'No valid fields supplied' });
+    const placeholders = columns.map((_, i) => `$${i + 1}`).join(', ');
+    const inserted = await q(
+      `INSERT INTO ${def.table} (${columns.join(', ')}) VALUES (${placeholders}) RETURNING *`,
+      columns.map((c) => {
+        const v = values[c];
+        return v !== null && typeof v === 'object' && !Array.isArray(v) ? JSON.stringify(v) : v;
+      }));
+    const { client_secret_hash, key_hash, enrollment_code_hash, token_hash, password_hash, ...row } = inserted.rows[0];
+    await audit(req, `hybrid.${req.params.entity}.create`, String(row.id || ''));
+    res.status(201).json({ ...row, ...extra });
+  }));
+
+  app.get('/api/hybrid/:entity/:id', requireAuth, wrap(async (req, res) => {
+    const def = ENTITIES[req.params.entity];
+    if (!def) return res.status(404).json({ error: 'Unknown entity' });
+    const r = await q(`SELECT * FROM ${def.table} WHERE id = $1`, [req.params.id]);
+    const row = r.rows[0];
+    const tenantId = req.query.tenantId ? String(req.query.tenantId) : null;
+    if (!row || (def.tenantColumn && !assertTenantAccess(row[def.tenantColumn], tenantId))) {
+      return res.status(404).json({ error: 'Not found' });
+    }
+    const { client_secret_hash, key_hash, enrollment_code_hash, token_hash, password_hash, ...safe } = row;
+    res.json(safe);
+  }));
+
+  app.patch('/api/hybrid/:entity/:id', requireAdmin, wrap(async (req, res) => {
+    const def = ENTITIES[req.params.entity];
+    if (!def) return res.status(404).json({ error: 'Unknown entity' });
+    const values = pickColumns(def, req.body || {});
+    const columns = Object.keys(values);
+    if (!columns.length) return res.status(400).json({ error: 'No valid fields supplied' });
+    const assignments = columns.map((c, i) => `${c} = $${i + 2}`).join(', ');
+    const r = await q(
+      `UPDATE ${def.table} SET ${assignments} WHERE id = $1 RETURNING *`,
+      [req.params.id, ...columns.map((c) => {
+        const v = values[c];
+        return v !== null && typeof v === 'object' && !Array.isArray(v) ? JSON.stringify(v) : v;
+      })]);
+    if (!r.rows[0]) return res.status(404).json({ error: 'Not found' });
+    const { client_secret_hash, key_hash, enrollment_code_hash, token_hash, password_hash, ...safe } = r.rows[0];
+    await audit(req, `hybrid.${req.params.entity}.update`, req.params.id);
+    res.json(safe);
+  }));
+
+  app.delete('/api/hybrid/:entity/:id', requireAdmin, wrap(async (req, res) => {
+    const def = ENTITIES[req.params.entity];
+    if (!def) return res.status(404).json({ error: 'Unknown entity' });
+    await q(`DELETE FROM ${def.table} WHERE id = $1`, [req.params.id]);
+    await audit(req, `hybrid.${req.params.entity}.delete`, req.params.id);
+    res.status(204).end();
+  }));
+}

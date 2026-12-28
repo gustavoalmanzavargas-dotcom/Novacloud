@@ -72,3 +72,727 @@ CREATE TABLE IF NOT EXISTS jobs (
 CREATE INDEX IF NOT EXISTS jobs_status_idx ON jobs(status);
 CREATE INDEX IF NOT EXISTS jobs_resource_idx ON jobs(resource_type, resource_id);
 CREATE INDEX IF NOT EXISTS jobs_created_at_idx ON jobs(created_at DESC);
+
+-- ===========================================================================
+-- Nova Identity + Hybrid foundation (additive; existing rows keep working).
+-- AD DS / GPO / AD FS / SCCM / MDT-Autopilot / WSUS / Exchange / SharePoint /
+-- file+backup / managed SQL / stack integration control planes.
+-- Protocol servers that are not built yet (SAML signing, SMTP/IMAP/POP3,
+-- SMB, Veeam API, LDAP/Kerberos) have registry/status rows only; the API
+-- reports them honestly instead of simulating them.
+-- ===========================================================================
+
+CREATE TABLE IF NOT EXISTS tenants (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  name TEXT NOT NULL,
+  slug TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','suspended','disabled')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS domains (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  fqdn TEXT NOT NULL UNIQUE,
+  is_primary BOOLEAN NOT NULL DEFAULT FALSE,
+  verified_at TIMESTAMPTZ,
+  verification_token TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS organizational_units (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  parent_id UUID REFERENCES organizational_units(id) ON DELETE SET NULL,
+  name TEXT NOT NULL,
+  path TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (tenant_id, path)
+);
+
+-- Directory attributes on the existing users table (additive only).
+ALTER TABLE users ADD COLUMN IF NOT EXISTS tenant_id UUID REFERENCES tenants(id) ON DELETE SET NULL;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS upn TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS ou_id UUID REFERENCES organizational_units(id) ON DELETE SET NULL;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS manager_id UUID REFERENCES users(id) ON DELETE SET NULL;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS job_title TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS department TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'cloud' CHECK (source IN ('cloud','onprem','federated'));
+ALTER TABLE users ADD COLUMN IF NOT EXISTS external_id TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS password_changed_at TIMESTAMPTZ;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS must_change_password BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS locked_until TIMESTAMPTZ;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS failed_logins INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_secret TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE UNIQUE INDEX IF NOT EXISTS users_tenant_upn_idx ON users(tenant_id, lower(upn)) WHERE upn IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS directory_groups (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  type TEXT NOT NULL DEFAULT 'security' CHECK (type IN ('security','distribution')),
+  scope TEXT NOT NULL DEFAULT 'global' CHECK (scope IN ('global','universal','domain_local')),
+  ou_id UUID REFERENCES organizational_units(id) ON DELETE SET NULL,
+  source TEXT NOT NULL DEFAULT 'cloud' CHECK (source IN ('cloud','onprem','federated')),
+  external_id TEXT,
+  description TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (tenant_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS devices (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  hostname TEXT NOT NULL,
+  ou_id UUID REFERENCES organizational_units(id) ON DELETE SET NULL,
+  os TEXT,
+  os_version TEXT,
+  serial TEXT,
+  join_type TEXT NOT NULL DEFAULT 'cloud' CHECK (join_type IN ('cloud','hybrid','onprem')),
+  owner_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+  compliance_state TEXT NOT NULL DEFAULT 'unknown' CHECK (compliance_state IN ('compliant','noncompliant','unknown')),
+  source TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('nova-agent','nexusrmm','novamdm','manual','sync')),
+  external_id TEXT,
+  attributes JSONB NOT NULL DEFAULT '{}'::jsonb,
+  last_seen_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS devices_tenant_idx ON devices(tenant_id);
+
+CREATE TABLE IF NOT EXISTS group_members (
+  group_id UUID NOT NULL REFERENCES directory_groups(id) ON DELETE CASCADE,
+  member_type TEXT NOT NULL CHECK (member_type IN ('user','group','device')),
+  member_id UUID NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (group_id, member_type, member_id)
+);
+
+CREATE TABLE IF NOT EXISTS service_accounts (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID REFERENCES tenants(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  description TEXT,
+  active BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS api_keys (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  service_account_id UUID NOT NULL REFERENCES service_accounts(id) ON DELETE CASCADE,
+  key_hash TEXT NOT NULL UNIQUE,
+  scopes TEXT[] NOT NULL DEFAULT '{}',
+  expires_at TIMESTAMPTZ,
+  last_used_at TIMESTAMPTZ,
+  revoked_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS directory_roles (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID REFERENCES tenants(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  permissions TEXT[] NOT NULL DEFAULT '{}',
+  is_builtin BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (tenant_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS role_assignments (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  role_id UUID NOT NULL REFERENCES directory_roles(id) ON DELETE CASCADE,
+  principal_type TEXT NOT NULL CHECK (principal_type IN ('user','group','service_account')),
+  principal_id UUID NOT NULL,
+  scope_type TEXT NOT NULL DEFAULT 'tenant' CHECK (scope_type IN ('tenant','ou','group','device_collection')),
+  scope_id UUID,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (role_id, principal_type, principal_id, scope_type, scope_id)
+);
+
+INSERT INTO directory_roles (tenant_id, name, permissions, is_builtin)
+SELECT NULL, v.name, v.permissions, TRUE FROM (VALUES
+  ('Global Admin', ARRAY['*']),
+  ('Directory Admin', ARRAY['directory.*']),
+  ('Policy Admin', ARRAY['policy.*','deployment.*','update.*']),
+  ('Helpdesk', ARRAY['directory.read','device.read','password.reset']),
+  ('Auditor', ARRAY['*.read','audit.read']),
+  ('Read Only', ARRAY['*.read'])
+) AS v(name, permissions)
+WHERE NOT EXISTS (
+  SELECT 1 FROM directory_roles r WHERE r.tenant_id IS NULL AND r.name = v.name
+);
+
+-- Group Policy equivalent -----------------------------------------------------
+CREATE TABLE IF NOT EXISTS policies (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  description TEXT,
+  version INTEGER NOT NULL DEFAULT 1,
+  status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','published','disabled')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (tenant_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS policy_settings (
+  policy_id UUID NOT NULL REFERENCES policies(id) ON DELETE CASCADE,
+  setting_key TEXT NOT NULL,
+  value JSONB NOT NULL,
+  PRIMARY KEY (policy_id, setting_key)
+);
+
+CREATE TABLE IF NOT EXISTS policy_links (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  policy_id UUID NOT NULL REFERENCES policies(id) ON DELETE CASCADE,
+  target_type TEXT NOT NULL CHECK (target_type IN ('tenant','domain','ou','group','device_collection')),
+  target_id UUID NOT NULL,
+  link_order INTEGER NOT NULL DEFAULT 1,
+  enforced BOOLEAN NOT NULL DEFAULT FALSE,
+  enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  security_group_id UUID REFERENCES directory_groups(id) ON DELETE SET NULL,
+  filter JSONB NOT NULL DEFAULT '[]'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS policy_results (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  device_id UUID NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+  policy_id UUID REFERENCES policies(id) ON DELETE SET NULL,
+  policy_version INTEGER,
+  settings_hash TEXT,
+  reported_settings JSONB NOT NULL DEFAULT '{}'::jsonb,
+  status TEXT NOT NULL CHECK (status IN ('applied','failed','not-applicable')),
+  detail TEXT,
+  reported_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS policy_results_device_idx ON policy_results(device_id, reported_at DESC);
+
+-- Federation (OIDC provider; SAML registry only until vetted XMLDSig lands) --
+CREATE TABLE IF NOT EXISTS oidc_signing_keys (
+  kid TEXT PRIMARY KEY,
+  public_key_pem TEXT NOT NULL,
+  private_key_encrypted TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  retired_at TIMESTAMPTZ
+);
+
+CREATE TABLE IF NOT EXISTS oidc_clients (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID REFERENCES tenants(id) ON DELETE CASCADE,
+  client_id TEXT NOT NULL UNIQUE,
+  client_secret_hash TEXT,
+  name TEXT NOT NULL,
+  redirect_uris TEXT[] NOT NULL DEFAULT '{}',
+  grant_types TEXT[] NOT NULL DEFAULT ARRAY['authorization_code','refresh_token'],
+  scopes TEXT[] NOT NULL DEFAULT ARRAY['openid','profile','email'],
+  is_first_party BOOLEAN NOT NULL DEFAULT FALSE,
+  stack_service_kind TEXT,
+  claims_mapping JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS oauth_codes (
+  code_hash TEXT PRIMARY KEY,
+  client_id TEXT NOT NULL,
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  redirect_uri TEXT NOT NULL,
+  scope TEXT NOT NULL DEFAULT 'openid',
+  nonce TEXT,
+  code_challenge TEXT,
+  expires_at TIMESTAMPTZ NOT NULL,
+  used_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS oauth_refresh_tokens (
+  token_hash TEXT PRIMARY KEY,
+  family_id UUID NOT NULL,
+  client_id TEXT NOT NULL,
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  scope TEXT NOT NULL DEFAULT 'openid',
+  expires_at TIMESTAMPTZ NOT NULL,
+  revoked_at TIMESTAMPTZ,
+  replaced_by_hash TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS saml_service_providers (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID REFERENCES tenants(id) ON DELETE CASCADE,
+  entity_id TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  acs_url TEXT,
+  name_id_format TEXT NOT NULL DEFAULT 'urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress',
+  claims_mapping JSONB NOT NULL DEFAULT '{}'::jsonb,
+  status TEXT NOT NULL DEFAULT 'registered' CHECK (status IN ('registered','disabled')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- SCCM / Configuration Manager equivalent ------------------------------------
+CREATE TABLE IF NOT EXISTS device_collections (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  rule JSONB,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (tenant_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS collection_members (
+  collection_id UUID NOT NULL REFERENCES device_collections(id) ON DELETE CASCADE,
+  device_id UUID NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+  source TEXT NOT NULL DEFAULT 'static' CHECK (source IN ('static','dynamic')),
+  PRIMARY KEY (collection_id, device_id)
+);
+
+CREATE TABLE IF NOT EXISTS packages (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  version TEXT NOT NULL DEFAULT '1.0.0',
+  platform TEXT NOT NULL DEFAULT 'windows',
+  source TEXT NOT NULL DEFAULT 'upload' CHECK (source IN ('upload','url','nexusrmm','novamdm')),
+  source_ref TEXT,
+  install_command TEXT,
+  uninstall_command TEXT,
+  detection_rule JSONB NOT NULL DEFAULT '{}'::jsonb,
+  sha256 TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS deployments (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  package_id UUID NOT NULL REFERENCES packages(id) ON DELETE CASCADE,
+  collection_id UUID NOT NULL REFERENCES device_collections(id) ON DELETE CASCADE,
+  action TEXT NOT NULL DEFAULT 'install' CHECK (action IN ('install','uninstall')),
+  schedule_at TIMESTAMPTZ,
+  deadline_at TIMESTAMPTZ,
+  maintenance_window JSONB NOT NULL DEFAULT '{}'::jsonb,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','paused','completed','cancelled')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS deployment_results (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  deployment_id UUID NOT NULL REFERENCES deployments(id) ON DELETE CASCADE,
+  device_id UUID NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+  status TEXT NOT NULL CHECK (status IN ('pending','installing','installed','failed','not-applicable')),
+  detail TEXT,
+  reported_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (deployment_id, device_id)
+);
+
+CREATE TABLE IF NOT EXISTS inventory_snapshots (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  device_id UUID NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+  source TEXT NOT NULL DEFAULT 'manual',
+  hardware JSONB NOT NULL DEFAULT '{}'::jsonb,
+  software JSONB NOT NULL DEFAULT '{}'::jsonb,
+  collected_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS compliance_baselines (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (tenant_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS baseline_items (
+  baseline_id UUID NOT NULL REFERENCES compliance_baselines(id) ON DELETE CASCADE,
+  setting_key TEXT NOT NULL,
+  expected JSONB NOT NULL,
+  PRIMARY KEY (baseline_id, setting_key)
+);
+
+-- Hybrid sync (on-prem + cloud together) --------------------------------------
+CREATE TABLE IF NOT EXISTS hybrid_sites (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  type TEXT NOT NULL DEFAULT 'onprem' CHECK (type IN ('onprem','cloud')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS sync_agents (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  site_id UUID NOT NULL REFERENCES hybrid_sites(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  key_hash TEXT,
+  enrollment_code_hash TEXT,
+  enrollment_expires_at TIMESTAMPTZ,
+  version TEXT,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','online','offline','revoked')),
+  last_seen_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS sync_queue (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  agent_id UUID REFERENCES sync_agents(id) ON DELETE CASCADE,
+  direction TEXT NOT NULL CHECK (direction IN ('inbound','outbound')),
+  entity_type TEXT NOT NULL,
+  entity_id TEXT,
+  operation TEXT NOT NULL CHECK (operation IN ('upsert','delete','command','report')),
+  payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+  entity_version INTEGER NOT NULL DEFAULT 1,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','delivered','acked','failed')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  acked_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS sync_queue_agent_idx ON sync_queue(agent_id, status, created_at);
+
+CREATE TABLE IF NOT EXISTS sync_conflicts (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID REFERENCES tenants(id) ON DELETE CASCADE,
+  entity_type TEXT NOT NULL,
+  entity_id TEXT NOT NULL,
+  attribute TEXT NOT NULL,
+  base_value JSONB,
+  local_value JSONB,
+  remote_value JSONB,
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','resolved-local','resolved-remote')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  resolved_at TIMESTAMPTZ,
+  resolved_by UUID REFERENCES users(id) ON DELETE SET NULL
+);
+
+-- MDT / Autopilot equivalent (control plane; imaging via ReForge) -------------
+CREATE TABLE IF NOT EXISTS provisioning_profiles (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  join_type TEXT NOT NULL DEFAULT 'hybrid' CHECK (join_type IN ('cloud','hybrid','onprem')),
+  ou_id UUID REFERENCES organizational_units(id) ON DELETE SET NULL,
+  policy_ids UUID[] NOT NULL DEFAULT '{}',
+  package_ids UUID[] NOT NULL DEFAULT '{}',
+  naming_template TEXT,
+  locale TEXT,
+  timezone TEXT,
+  keyboard TEXT,
+  skip_oobe_steps JSONB NOT NULL DEFAULT '{}'::jsonb,
+  admin_account_mode TEXT NOT NULL DEFAULT 'managed',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS device_registrations (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  serial TEXT,
+  hardware_hash TEXT,
+  macs TEXT[] NOT NULL DEFAULT '{}',
+  profile_id UUID REFERENCES provisioning_profiles(id) ON DELETE SET NULL,
+  assigned_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+  status TEXT NOT NULL DEFAULT 'registered' CHECK (status IN ('registered','provisioning','provisioned','failed','retired')),
+  source TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('csv','api','agent','manual')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS device_registrations_serial_idx ON device_registrations(lower(serial));
+
+CREATE TABLE IF NOT EXISTS task_sequences (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  version INTEGER NOT NULL DEFAULT 1,
+  mode TEXT NOT NULL DEFAULT 'zero-touch' CHECK (mode IN ('lite-touch','zero-touch')),
+  steps JSONB NOT NULL DEFAULT '[]'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS provisioning_runs (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  registration_id UUID NOT NULL REFERENCES device_registrations(id) ON DELETE CASCADE,
+  sequence_id UUID REFERENCES task_sequences(id) ON DELETE SET NULL,
+  status TEXT NOT NULL DEFAULT 'running' CHECK (status IN ('running','succeeded','failed')),
+  current_step INTEGER NOT NULL DEFAULT 0,
+  step_results JSONB NOT NULL DEFAULT '[]'::jsonb,
+  error TEXT,
+  started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  finished_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- WSUS / Nova Update equivalent (catalog from real agent reports only) --------
+CREATE TABLE IF NOT EXISTS update_catalog (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID REFERENCES tenants(id) ON DELETE CASCADE,
+  external_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  product TEXT,
+  classification TEXT NOT NULL DEFAULT 'security' CHECK (classification IN ('security','critical','feature','driver','definition')),
+  severity TEXT,
+  release_date DATE,
+  supersedes TEXT[] NOT NULL DEFAULT '{}',
+  reboot_required BOOLEAN NOT NULL DEFAULT FALSE,
+  source TEXT NOT NULL DEFAULT 'agent-report' CHECK (source IN ('agent-report','vendor-feed')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (tenant_id, external_id)
+);
+
+CREATE TABLE IF NOT EXISTS device_updates (
+  device_id UUID NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+  update_id UUID NOT NULL REFERENCES update_catalog(id) ON DELETE CASCADE,
+  state TEXT NOT NULL CHECK (state IN ('needed','approved','installing','installed','failed','declined')),
+  error_code TEXT,
+  reported_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (device_id, update_id)
+);
+
+CREATE TABLE IF NOT EXISTS update_approvals (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  update_id UUID NOT NULL REFERENCES update_catalog(id) ON DELETE CASCADE,
+  collection_id UUID REFERENCES device_collections(id) ON DELETE CASCADE,
+  ring TEXT CHECK (ring IN ('pilot','broad','critical')),
+  action TEXT NOT NULL DEFAULT 'approve' CHECK (action IN ('approve','decline','uninstall')),
+  deadline_at TIMESTAMPTZ,
+  auto_approve_rule JSONB,
+  approved_by UUID REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- NovaMail (Exchange equivalent) control plane --------------------------------
+-- Mailbox/domain/list administration is real; SMTP/IMAP/POP3/CalDAV protocol
+-- servers are NOT built in this slice and are reported as not-built.
+CREATE TABLE IF NOT EXISTS mail_domains (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  domain TEXT NOT NULL UNIQUE,
+  dkim_selector TEXT,
+  spf_status TEXT NOT NULL DEFAULT 'unverified',
+  dmarc_status TEXT NOT NULL DEFAULT 'unverified',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS mailboxes (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+  address TEXT NOT NULL UNIQUE,
+  type TEXT NOT NULL DEFAULT 'user' CHECK (type IN ('user','shared','room','equipment')),
+  quota_mb INTEGER NOT NULL DEFAULT 51200,
+  retention_days INTEGER,
+  legal_hold BOOLEAN NOT NULL DEFAULT FALSE,
+  location TEXT NOT NULL DEFAULT 'cloud' CHECK (location IN ('cloud','onprem','hybrid')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS mail_aliases (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  mailbox_id UUID NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
+  alias TEXT NOT NULL UNIQUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS distribution_lists (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  address TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS distribution_members (
+  list_id UUID NOT NULL REFERENCES distribution_lists(id) ON DELETE CASCADE,
+  member_address TEXT NOT NULL,
+  PRIMARY KEY (list_id, member_address)
+);
+
+-- SharePoint equivalent control plane (sites/libraries/documents/lists) -------
+CREATE TABLE IF NOT EXISTS nova_sites (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  slug TEXT NOT NULL,
+  template TEXT NOT NULL DEFAULT 'team' CHECK (template IN ('team','communication','project')),
+  owner_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (tenant_id, slug)
+);
+
+CREATE TABLE IF NOT EXISTS site_members (
+  site_id UUID NOT NULL REFERENCES nova_sites(id) ON DELETE CASCADE,
+  principal_type TEXT NOT NULL CHECK (principal_type IN ('user','group')),
+  principal_id UUID NOT NULL,
+  role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('owner','member','visitor')),
+  PRIMARY KEY (site_id, principal_type, principal_id)
+);
+
+CREATE TABLE IF NOT EXISTS site_libraries (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  site_id UUID NOT NULL REFERENCES nova_sites(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  versioning BOOLEAN NOT NULL DEFAULT TRUE,
+  checkout_required BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS site_documents (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  library_id UUID NOT NULL REFERENCES site_libraries(id) ON DELETE CASCADE,
+  path TEXT NOT NULL,
+  current_version INTEGER NOT NULL DEFAULT 1,
+  size_bytes BIGINT NOT NULL DEFAULT 0,
+  sha256 TEXT,
+  content_type TEXT,
+  metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+  checked_out_by UUID REFERENCES users(id) ON DELETE SET NULL,
+  deleted_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (library_id, path)
+);
+
+CREATE TABLE IF NOT EXISTS site_document_versions (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  document_id UUID NOT NULL REFERENCES site_documents(id) ON DELETE CASCADE,
+  version INTEGER NOT NULL,
+  author_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+  comment TEXT,
+  blob_ref TEXT,
+  sha256 TEXT,
+  size_bytes BIGINT NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (document_id, version)
+);
+
+CREATE TABLE IF NOT EXISTS site_lists (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  site_id UUID NOT NULL REFERENCES nova_sites(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  schema JSONB NOT NULL DEFAULT '[]'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS site_list_items (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  list_id UUID NOT NULL REFERENCES site_lists(id) ON DELETE CASCADE,
+  values JSONB NOT NULL DEFAULT '{}'::jsonb,
+  version INTEGER NOT NULL DEFAULT 1,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS sharing_links (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  object_type TEXT NOT NULL CHECK (object_type IN ('site','library','document','list')),
+  object_id UUID NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  access TEXT NOT NULL DEFAULT 'view' CHECK (access IN ('view','edit')),
+  expires_at TIMESTAMPTZ,
+  created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- File / backup (LightNas SMB + own backup + standard Veeam targets) ---------
+CREATE TABLE IF NOT EXISTS backup_targets (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID REFERENCES tenants(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  type TEXT NOT NULL CHECK (type IN ('local','lightnas','s3','smb','nfs','novacloud')),
+  endpoint TEXT,
+  immutable BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS backup_jobs (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID REFERENCES tenants(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  source_type TEXT NOT NULL CHECK (source_type IN ('share','vm','container','novacloud-db','novamail','sites','managed-sql')),
+  source_ref TEXT,
+  target_id UUID REFERENCES backup_targets(id) ON DELETE SET NULL,
+  schedule TEXT,
+  retention JSONB NOT NULL DEFAULT '{}'::jsonb,
+  encryption BOOLEAN NOT NULL DEFAULT TRUE,
+  verify_after_backup BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS backup_runs (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  job_id UUID NOT NULL REFERENCES backup_jobs(id) ON DELETE CASCADE,
+  status TEXT NOT NULL CHECK (status IN ('running','succeeded','failed','verified','restore-tested')),
+  size_bytes BIGINT,
+  checksum TEXT,
+  detail TEXT,
+  started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  finished_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Managed SQL (PostgreSQL-first; no T-SQL/Azure SQL equivalence claim) ---------
+CREATE TABLE IF NOT EXISTS managed_sql_instances (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID REFERENCES tenants(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  engine TEXT NOT NULL DEFAULT 'postgresql' CHECK (engine IN ('postgresql','mysql','mariadb')),
+  version TEXT,
+  size_tier TEXT NOT NULL DEFAULT 'single',
+  storage_gb INTEGER NOT NULL DEFAULT 20,
+  status TEXT NOT NULL DEFAULT 'running' CHECK (status IN ('provisioning','running','stopped','failed')),
+  endpoint TEXT,
+  port INTEGER,
+  schema_name TEXT,
+  ha_mode TEXT NOT NULL DEFAULT 'single' CHECK (ha_mode IN ('single','standby-async')),
+  backup_policy JSONB NOT NULL DEFAULT '{}'::jsonb,
+  firewall_rules JSONB NOT NULL DEFAULT '[]'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS managed_sql_databases (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  instance_id UUID NOT NULL REFERENCES managed_sql_instances(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (instance_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS managed_sql_logins (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  instance_id UUID NOT NULL REFERENCES managed_sql_instances(id) ON DELETE CASCADE,
+  username TEXT NOT NULL,
+  password_hash TEXT NOT NULL,
+  privileges TEXT[] NOT NULL DEFAULT ARRAY['connect'],
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (instance_id, username)
+);
+
+-- Stack registry (Horus SIEM/EDR, Nexus Workspace Teams, RMM, MDM, LightNas…) -
+CREATE TABLE IF NOT EXISTS stack_services (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID REFERENCES tenants(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK (kind IN ('horus','workspace','nexusrmm','novamdm','lightnas','novamail','sites','reforge','managed-sql','novacloud')),
+  name TEXT NOT NULL,
+  base_url TEXT,
+  health_path TEXT NOT NULL DEFAULT '/api/health',
+  oidc_client_id TEXT,
+  status TEXT NOT NULL DEFAULT 'not-configured' CHECK (status IN ('not-configured','online','offline','degraded')),
+  last_health_at TIMESTAMPTZ,
+  health_detail JSONB NOT NULL DEFAULT '{}'::jsonb,
+  capabilities JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Terms & Conditions acceptance ------------------------------------------------
+CREATE TABLE IF NOT EXISTS terms_versions (
+  version TEXT PRIMARY KEY,
+  body TEXT NOT NULL,
+  effective_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS terms_acceptances (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID REFERENCES tenants(id) ON DELETE SET NULL,
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  version TEXT NOT NULL REFERENCES terms_versions(version),
+  ip INET,
+  accepted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (user_id, version, tenant_id)
+);

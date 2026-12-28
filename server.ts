@@ -14,6 +14,7 @@ import { spawn, spawnSync } from 'child_process';
 import http from 'http';
 import net from 'net';
 import { novaAgentConfigured, novaAgentRequest, novaAgentUpload } from './server/novaAgentClient';
+import { registerHybridRoutes } from './server/hybridRoutes';
 import {
   cachedClusterSummary, cachedSessionUser, invalidateClusterCache,
   invalidateSessionUser, loginRateLimit, novaEngineStats, peekClusterSummary,
@@ -345,7 +346,7 @@ app.post('/api/auth/login', loginRateLimit, async (req, res) => {
     return res.status(429).json({ error: 'Too many failed login attempts; account temporarily locked' });
   }
   const result = await pool.query(
-    'SELECT id, email, display_name, password_hash, role FROM users WHERE email = $1 AND active = TRUE',
+    'SELECT id, email, display_name, password_hash, role FROM users WHERE (email = $1 OR lower(upn) = $1) AND active = TRUE',
     [email],
   );
   const user = result.rows[0];
@@ -422,6 +423,11 @@ async function requireAdmin(req: Request, res: Response, next: NextFunction) {
   if (user.role !== 'admin') return res.status(403).json({ error: 'Administrator access required' });
   next();
 }
+
+// Nova Identity + hybrid management (directory, policy/RSoP, OIDC federation,
+// SCCM/WSUS/MDT control planes, hybrid sync, NovaMail/Sites administration,
+// managed SQL, stack registry, Terms). See server/hybridRoutes.ts.
+registerHybridRoutes(app, { pool, requireAuth, requireAdmin });
 
 app.post('/api/shell/exec', requireAdmin, async (req, res) => {
   const command = String(req.body?.command || '').trim();
