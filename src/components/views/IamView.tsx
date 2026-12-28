@@ -17,10 +17,30 @@ interface UserRecord {
   lastLoginAt?: string | null;
 }
 
+interface HybridOverview {
+  counts: Record<string, number>;
+  parity: { row: string; state: string; detail: string }[];
+}
+
+interface StackService {
+  id: string;
+  kind: string;
+  name: string;
+  base_url?: string | null;
+  status: string;
+  last_health_at?: string | null;
+}
+
 export const IamView: React.FC<IamViewProps> = ({ themeMode = 'dark' }) => {
   const isLight = themeMode === 'light';
   const [users, setUsers] = useState<UserRecord[]>([]);
   const [loading, setLoading] = useState(true);
+  const [overview, setOverview] = useState<HybridOverview | null>(null);
+  const [stackServices, setStackServices] = useState<StackService[]>([]);
+  const [terms, setTerms] = useState<{ currentVersion: string; accepted: boolean } | null>(null);
+  const [tenantName, setTenantName] = useState('');
+  const [tenantSlug, setTenantSlug] = useState('');
+  const [hybridMessage, setHybridMessage] = useState('');
 
   const load = async () => {
     setLoading(true);
@@ -35,7 +55,49 @@ export const IamView: React.FC<IamViewProps> = ({ themeMode = 'dark' }) => {
     }
   };
 
-  useEffect(() => { load(); }, []);
+  const loadHybrid = async () => {
+    try {
+      const [overviewRes, stackRes, termsRes] = await Promise.all([
+        fetch('/api/hybrid/overview'),
+        fetch('/api/hybrid/stack-services'),
+        fetch('/api/terms/status'),
+      ]);
+      if (overviewRes.ok) setOverview(await overviewRes.json());
+      if (stackRes.ok) setStackServices(await stackRes.json());
+      if (termsRes.ok) setTerms(await termsRes.json());
+    } catch {
+      // Hybrid panel stays in its honest empty state below.
+    }
+  };
+
+  useEffect(() => { load(); loadHybrid(); }, []);
+
+  const acceptTerms = async () => {
+    const response = await fetch('/api/terms/accept', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    setHybridMessage(response.ok ? 'Terms accepted.' : 'Unable to accept terms.');
+    loadHybrid();
+  };
+
+  const createTenant = async () => {
+    const response = await fetch('/api/hybrid/tenants', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: tenantName, slug: tenantSlug }),
+    });
+    const body = await response.json().catch(() => ({}));
+    setHybridMessage(response.ok ? `Tenant ${body.name} created.` : body.error || 'Unable to create tenant.');
+    if (response.ok) { setTenantName(''); setTenantSlug(''); }
+    loadHybrid();
+  };
+
+  const healthCheck = async (id: string) => {
+    await fetch(`/api/hybrid/stack-services/${id}/health-check`, { method: 'POST' });
+    loadHybrid();
+  };
 
   return (
     <div className="space-y-6 pb-12">
@@ -88,6 +150,105 @@ export const IamView: React.FC<IamViewProps> = ({ themeMode = 'dark' }) => {
             </table>
           </div>
         )}
+      </div>
+
+      <div className={`rounded-xl border p-5 space-y-4 ${isLight ? 'bg-white border-slate-200' : 'bg-slate-900/70 border-slate-800'}`}>
+        <div>
+          <h2 className="text-sm font-bold">Nova Identity & Hybrid Management</h2>
+          <p className={`text-xs mt-1 ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
+            Directory, policy, federation, device management, updates, provisioning, mail/sites
+            administration, managed SQL and stack integration. States below are honest:
+            partial or unverified means exactly that, not Microsoft equivalence.
+          </p>
+        </div>
+
+        {terms && !terms.accepted && (
+          <div className="flex flex-wrap items-center gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3">
+            <p className="text-xs flex-1">
+              Terms & License Conditions version {terms.currentVersion} must be accepted before
+              creating tenants. Abusing licenses or misusing the products can bring legal
+              repercussions; Cyverax will use all available legal remedies.
+            </p>
+            <button onClick={acceptTerms} className="px-3 py-2 rounded-lg bg-cyan-600 text-white text-xs font-semibold">
+              Accept Terms
+            </button>
+          </div>
+        )}
+
+        {overview ? (
+          <>
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+              {Object.entries(overview.counts).map(([key, value]) => (
+                <div key={key} className={`rounded-lg border px-3 py-2 ${isLight ? 'border-slate-200' : 'border-slate-800'}`}>
+                  <div className="text-lg font-bold">{value}</div>
+                  <div className="text-[11px] uppercase tracking-wide text-slate-500">{key.replace(/_/g, ' ')}</div>
+                </div>
+              ))}
+            </div>
+            <div className="space-y-2">
+              {overview.parity.map((item) => (
+                <div key={item.row} className="flex gap-3 text-xs">
+                  <span className={`shrink-0 font-mono font-semibold ${item.state === 'unverified' ? 'text-amber-500' : 'text-cyan-500'}`}>
+                    {item.state}
+                  </span>
+                  <span>
+                    <span className="font-semibold">{item.row}.</span>{' '}
+                    <span className={isLight ? 'text-slate-500' : 'text-slate-400'}>{item.detail}</span>
+                  </span>
+                </div>
+              ))}
+            </div>
+          </>
+        ) : (
+          <p className={`text-sm ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
+            Hybrid overview unavailable. Run the database migration, then refresh.
+          </p>
+        )}
+
+        <div className="flex flex-wrap items-end gap-2">
+          <label className="text-xs">
+            <span className="block mb-1 font-semibold">New tenant name</span>
+            <input value={tenantName} onChange={(e) => setTenantName(e.target.value)}
+              className={`px-3 py-2 rounded-lg border bg-transparent ${isLight ? 'border-slate-300' : 'border-slate-700'}`} />
+          </label>
+          <label className="text-xs">
+            <span className="block mb-1 font-semibold">Slug</span>
+            <input value={tenantSlug} onChange={(e) => setTenantSlug(e.target.value)}
+              className={`px-3 py-2 rounded-lg border bg-transparent ${isLight ? 'border-slate-300' : 'border-slate-700'}`} />
+          </label>
+          <button onClick={createTenant} disabled={!tenantName || !tenantSlug}
+            className="px-3 py-2 rounded-lg bg-cyan-600 text-white text-xs font-semibold disabled:opacity-50">
+            Create Tenant
+          </button>
+          {hybridMessage && <span className="text-xs">{hybridMessage}</span>}
+        </div>
+
+        <div>
+          <h3 className="text-xs font-bold uppercase tracking-wide text-slate-500 mb-2">Stack Services</h3>
+          {stackServices.length === 0 ? (
+            <p className={`text-xs ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
+              No stack services registered. Register Horus, Nexus Workspace, NexusRMM, NovaMDM,
+              LightNas or ReForge via the API; unconfigured services report as not configured,
+              never as healthy.
+            </p>
+          ) : (
+            <div className="space-y-2">
+              {stackServices.map((svc) => (
+                <div key={svc.id} className="flex flex-wrap items-center gap-3 text-xs">
+                  <span className="font-semibold">{svc.name}</span>
+                  <span className="font-mono text-slate-500">{svc.kind}</span>
+                  <span className={svc.status === 'online' ? 'text-emerald-500' : svc.status === 'not-configured' ? 'text-amber-500' : 'text-red-500'}>
+                    {svc.status}
+                  </span>
+                  <span className="text-slate-500">{svc.base_url || 'no URL configured'}</span>
+                  <button onClick={() => healthCheck(svc.id)} className="px-2 py-1 rounded border text-[11px] font-semibold">
+                    Health Check
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );
