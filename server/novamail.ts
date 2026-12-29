@@ -8,19 +8,31 @@
 //   NOVAMAIL_IMAP_PORT        IMAP (LOGIN with mailbox address + the
 //                             directory user's password)
 //   NOVAMAIL_RELAY=1          run the outbound MX relay worker
-// Honest limits: plain text protocols (no STARTTLS yet — private network or
-// TLS-terminating proxy, same as LDAP), no POP3/CalDAV/CardDAV/ActiveSync/
-// MAPI/EWS, no DKIM signing yet, shared mailboxes without an owning user
-// cannot log in. External delivery is queued, never faked as sent.
+//   NOVAMAIL_TLS_CERT_FILE / NOVAMAIL_TLS_KEY_FILE
+//                             PEM files enabling STARTTLS on SMTP +
+//                             submission + IMAP (AUTH/LOGIN then require
+//                             TLS first). Without them the listeners are
+//                             plain text and status says so plainly.
+//   NOVAMAIL_DKIM_DOMAIN / NOVAMAIL_DKIM_SELECTOR /
+//   NOVAMAIL_DKIM_PRIVATE_KEY_FILE
+//                             DKIM rsa-sha256 signing for authenticated
+//                             submission (and relay of queued mail) from
+//                             that domain. The selector TXT record to
+//                             publish is reported by the status API.
+// Honest limits: no POP3/CalDAV/CardDAV/ActiveSync/MAPI/EWS, shared
+// mailboxes without an owning user cannot log in, no IMAP IDLE. External
+// delivery is queued, never faked as sent.
 import crypto from 'node:crypto';
 import dns from 'node:dns';
+import fs from 'node:fs';
 import net from 'node:net';
+import tls from 'node:tls';
 import type { Express, NextFunction, Request, Response } from 'express';
 import {
-  DEFAULT_FOLDERS, MailQuotaError, addressDomain, applyFlagChange, dotStuff,
-  dotUnstuff, imapEnvelope, imapInternalDate, imapQuote, normalizeAddress,
-  normalizeFlags, normalizeFolderName, parseHeaders, parseSequenceSet,
-  parseSmtpPath,
+  DEFAULT_FOLDERS, MailQuotaError, addressDomain, applyFlagChange, dkimAlreadySigned,
+  dkimDnsRecord, dkimSign, dotStuff, dotUnstuff, imapEnvelope, imapInternalDate,
+  imapQuote, normalizeAddress, normalizeFlags, normalizeFolderName, parseHeaders,
+  parseSequenceSet, parseSmtpPath,
 } from './novamailCore.ts';
 
 export interface MailIdentity {
@@ -95,6 +107,56 @@ type VerifyPassword = (password: string, hash: string) => Promise<boolean>;
 
 const MAX_MESSAGE_BYTES = () => Number(process.env.NOVAMAIL_MAX_MESSAGE_BYTES || 25 * 1024 * 1024);
 const HOSTNAME = () => process.env.NOVAMAIL_HOSTNAME || 'novamail.local';
+
+export interface MailTlsOptions { key: string | Buffer; cert: string | Buffer; ca?: string | Buffer }
+export interface MailDkimOptions { domain: string; selector: string; privateKeyPem: string }
+
+export function loadMailTlsFromEnv(env: NodeJS.ProcessEnv = process.env): {
+  tls: MailTlsOptions | null; error: string | null;
+} {
+  const certFile = env.NOVAMAIL_TLS_CERT_FILE || '';
+  const keyFile = env.NOVAMAIL_TLS_KEY_FILE || '';
+  if (!certFile && !keyFile) return { tls: null, error: null };
+  if (!certFile || !keyFile) {
+    return { tls: null, error: 'Set both NOVAMAIL_TLS_CERT_FILE and NOVAMAIL_TLS_KEY_FILE' };
+  }
+  try {
+    const options: MailTlsOptions = {
+      cert: fs.readFileSync(certFile), key: fs.readFileSync(keyFile),
+    };
+    // Prove the pair loads now, not on the first STARTTLS handshake.
+    tls.createSecureContext(options);
+    return { tls: options, error: null };
+  } catch (error) {
+    return { tls: null, error: `TLS files did not load: ${(error as Error).message}` };
+  }
+}
+
+export function loadMailDkimFromEnv(env: NodeJS.ProcessEnv = process.env): {
+  dkim: MailDkimOptions | null; error: string | null;
+} {
+  const domain = (env.NOVAMAIL_DKIM_DOMAIN || '').trim().toLowerCase();
+  const selector = (env.NOVAMAIL_DKIM_SELECTOR || '').trim().toLowerCase();
+  const keyFile = env.NOVAMAIL_DKIM_PRIVATE_KEY_FILE || '';
+  if (!domain && !selector && !keyFile) return { dkim: null, error: null };
+  if (!domain || !selector || !keyFile) {
+    return { dkim: null, error: 'Set NOVAMAIL_DKIM_DOMAIN, NOVAMAIL_DKIM_SELECTOR and NOVAMAIL_DKIM_PRIVATE_KEY_FILE together' };
+  }
+  try {
+    const privateKeyPem = fs.readFileSync(keyFile, 'utf8');
+    crypto.createPrivateKey(privateKeyPem);
+    return { dkim: { domain, selector, privateKeyPem }, error: null };
+  } catch (error) {
+    return { dkim: null, error: `DKIM key did not load: ${(error as Error).message}` };
+  }
+}
+
+function maybeDkimSign(raw: Buffer, envelopeFrom: string, dkim?: MailDkimOptions | null): Buffer {
+  if (!dkim || !envelopeFrom) return raw;
+  if (addressDomain(envelopeFrom) !== dkim.domain) return raw;
+  if (dkimAlreadySigned(raw, dkim.domain, dkim.selector)) return raw;
+  return dkimSign(raw, dkim);
+}
 
 // ---------------------------------------------------------------------------
 // In-memory store: same semantics as the PostgreSQL store, used by tests so
@@ -605,16 +667,23 @@ export function startSmtpServer(options: {
   port: number;
   /** Submission mode: AUTH required, sender ownership enforced, relay queued. */
   submission: boolean;
+  /** When set, STARTTLS is advertised; submission AUTH then requires TLS. */
+  tls?: MailTlsOptions | null;
+  /** When set, authenticated mail from the DKIM domain is signed. */
+  dkim?: MailDkimOptions | null;
 }): MailServerHandle {
   const { store, verifyPassword, submission } = options;
+  const tlsOptions = options.tls || null;
+  const dkim = options.dkim || null;
   let connections = 0;
   const server = net.createServer((socket) => {
     if (connections >= 100) { socket.end('421 Too many connections\r\n'); return; }
     connections += 1;
     socket.on('close', () => { connections -= 1; });
     socket.setTimeout(120_000, () => socket.destroy());
-    socket.setEncoding('latin1');
 
+    let stream: net.Socket = socket;
+    let secure = false;
     let buffer = '';
     let greeted = false;
     let identity: MailIdentity | null = null;
@@ -627,7 +696,7 @@ export function startSmtpServer(options: {
     let authUser = '';
     let busy = Promise.resolve();
 
-    const send = (line: string) => socket.write(`${line}\r\n`);
+    const send = (line: string) => stream.write(`${line}\r\n`);
     const resetTransaction = () => { sender = null; recipients = []; };
     send(`220 ${HOSTNAME()} NovaMail ${submission ? 'submission' : 'SMTP'} ready`);
 
@@ -641,8 +710,20 @@ export function startSmtpServer(options: {
         return;
       }
       const received = `Received: from ${socket.remoteAddress || 'unknown'} by ${HOSTNAME()} ` +
-        `with ${submission ? 'ESMTPSA' : 'ESMTP'} id ${crypto.randomUUID()}; ${new Date().toUTCString()}\r\n`;
-      const raw = Buffer.from(received + (rawText.endsWith('\r\n') ? rawText : `${rawText}\r\n`), 'latin1');
+        `with ${submission ? 'ESMTPSA' : secure ? 'ESMTPS' : 'ESMTP'} id ${crypto.randomUUID()}; ${new Date().toUTCString()}\r\n`;
+      let raw: Buffer = Buffer.from(received + (rawText.endsWith('\r\n') ? rawText : `${rawText}\r\n`), 'latin1');
+      // DKIM-sign only authenticated submission mail from our domain —
+      // never inbound receive traffic, whose sender can be spoofed.
+      if (submission && identity) {
+        try {
+          raw = maybeDkimSign(raw, sender || '', dkim);
+        } catch (error) {
+          console.error('[novamail] DKIM signing failed:', (error as Error).message);
+          send('451 DKIM signing failed, try again later');
+          resetTransaction();
+          return;
+        }
+      }
       const mailboxIds = new Set<string>();
       const external = new Set<string>();
       for (const recipient of recipients) {
@@ -715,13 +796,15 @@ export function startSmtpServer(options: {
             `250-SIZE ${MAX_MESSAGE_BYTES()}`,
             '250-8BITMIME',
           ];
-          if (submission) extensions.push('250-AUTH LOGIN PLAIN');
+          if (tlsOptions && !secure) extensions.push('250-STARTTLS');
+          if (submission && (!tlsOptions || secure)) extensions.push('250-AUTH LOGIN PLAIN');
           extensions.push('250 HELP');
-          socket.write(`${extensions.join('\r\n')}\r\n`);
+          stream.write(`${extensions.join('\r\n')}\r\n`);
           break;
         }
         case 'AUTH': {
           if (!submission) { send('502 AUTH is only available on the submission port'); break; }
+          if (tlsOptions && !secure) { send('530 Must issue a STARTTLS command first'); break; }
           if (identity) { send('503 Already authenticated'); break; }
           const [mechanism, initial] = rest.trim().split(/\s+/, 2);
           const mech = (mechanism || '').toUpperCase();
@@ -805,11 +888,21 @@ export function startSmtpServer(options: {
           break;
         case 'QUIT':
           send('221 Bye');
-          socket.end();
+          stream.end();
           break;
-        case 'STARTTLS':
-          send('502 STARTTLS is not built yet; use a private network or TLS proxy');
+        case 'STARTTLS': {
+          if (!tlsOptions) {
+            send('502 STARTTLS is not configured (set NOVAMAIL_TLS_CERT_FILE and NOVAMAIL_TLS_KEY_FILE)');
+            break;
+          }
+          if (secure) { send('503 TLS already active'); break; }
+          if (sender !== null || recipients.length) { send('503 RSET before STARTTLS'); break; }
+          await new Promise<void>((resolve) => {
+            stream.write('220 2.0.0 Ready to start TLS\r\n', () => resolve());
+          });
+          upgradeToTls();
           break;
+        }
         case 'VRFY':
         case 'EXPN':
           send('502 Command not implemented');
@@ -830,7 +923,7 @@ export function startSmtpServer(options: {
       send('235 Authentication successful');
     }
 
-    socket.on('data', (chunk: string) => {
+    function onData(chunk: string): void {
       buffer += chunk;
       let index: number;
       while ((index = buffer.indexOf('\n')) >= 0) {
@@ -845,8 +938,30 @@ export function startSmtpServer(options: {
         });
       }
       if (buffer.length > MAX_MESSAGE_BYTES() + 131072) socket.destroy();
-    });
-    socket.on('error', () => undefined);
+    }
+    function attach(next: net.Socket): void {
+      stream = next;
+      next.setEncoding('latin1');
+      next.on('data', onData);
+      next.on('error', () => undefined);
+    }
+    function upgradeToTls(): void {
+      // Discard any pipelined plaintext; state resets per RFC 3207.
+      stream.removeListener('data', onData);
+      buffer = '';
+      greeted = false;
+      identity = null;
+      authStage = null;
+      resetTransaction();
+      const secureSocket = new tls.TLSSocket(socket, {
+        isServer: true,
+        secureContext: tls.createSecureContext(tlsOptions!),
+      });
+      secure = true;
+      secureSocket.on('error', () => socket.destroy());
+      attach(secureSocket as unknown as net.Socket);
+    }
+    attach(socket);
   });
   return listenHandle(server, options.port);
 }
@@ -854,8 +969,9 @@ export function startSmtpServer(options: {
 // ---------------------------------------------------------------------------
 // IMAP4rev1 server: LOGIN, LIST/LSUB, CREATE/DELETE, SELECT/EXAMINE,
 // STATUS, APPEND, FETCH/UID FETCH, STORE/UID STORE, SEARCH/UID SEARCH,
-// COPY/UID COPY, EXPUNGE, CLOSE, CHECK, NOOP, LOGOUT, CAPABILITY.
-// Not built: IDLE, MOVE, THREAD/SORT, CONDSTORE/QRESYNC, STARTTLS.
+// COPY/UID COPY, EXPUNGE, CLOSE, CHECK, NOOP, LOGOUT, CAPABILITY,
+// STARTTLS (when TLS files are configured; LOGIN then requires TLS).
+// Not built: IDLE, MOVE, THREAD/SORT, CONDSTORE/QRESYNC.
 // ---------------------------------------------------------------------------
 function imapTokens(rest: string): string[] {
   const tokens: string[] = [];
@@ -895,16 +1011,19 @@ export function startImapServer(options: {
   store: MailStore;
   verifyPassword: VerifyPassword;
   port: number;
+  tls?: MailTlsOptions | null;
 }): MailServerHandle {
   const { store, verifyPassword } = options;
+  const tlsOptions = options.tls || null;
   let connections = 0;
   const server = net.createServer((socket) => {
     if (connections >= 100) { socket.end('* BYE Too many connections\r\n'); return; }
     connections += 1;
     socket.on('close', () => { connections -= 1; });
     socket.setTimeout(30 * 60_000, () => socket.destroy());
-    socket.setEncoding('latin1');
 
+    let stream: net.Socket = socket;
+    let secure = false;
     let buffer = '';
     let identity: MailIdentity | null = null;
     let selected: { folder: MailFolder; readOnly: boolean } | null = null;
@@ -913,9 +1032,13 @@ export function startImapServer(options: {
     } | null = null;
     let busy = Promise.resolve();
 
-    const send = (line: string) => socket.write(`${line}\r\n`);
-    const capabilities = () =>
-      `IMAP4rev1 LITERAL+ UIDPLUS CHILDREN ${identity ? '' : 'AUTH=PLAIN '}`.trim();
+    const send = (line: string) => stream.write(`${line}\r\n`);
+    const capabilities = () => {
+      const parts = ['IMAP4rev1', 'LITERAL+', 'UIDPLUS', 'CHILDREN'];
+      if (tlsOptions && !secure) parts.push('STARTTLS', 'LOGINDISABLED');
+      else if (!identity) parts.push('AUTH=PLAIN');
+      return parts.join(' ');
+    };
     send(`* OK [CAPABILITY ${capabilities()}] NovaMail IMAP ready`);
 
     async function folderOrNull(name: string): Promise<MailFolder | null> {
@@ -979,9 +1102,9 @@ export function startImapServer(options: {
           message.flags = [...message.flags, '\\Seen'];
         }
         const parts = fetchItems(message, items, byUid);
-        socket.write(`* ${position + 1} FETCH (`);
-        for (const part of parts) socket.write(part as any);
-        socket.write(')\r\n');
+        stream.write(`* ${position + 1} FETCH (`);
+        for (const part of parts) stream.write(part as any);
+        stream.write(')\r\n');
       }
       if (seenUids.length) {
         await store.setFlags(identity.mailboxId, selected.folder.name, seenUids, 'add', ['\\Seen']);
@@ -1037,7 +1160,7 @@ export function startImapServer(options: {
     }
 
     async function handleCommand(tag: string, verb: string, rest: string): Promise<void> {
-      const needAuth = !['CAPABILITY', 'LOGIN', 'LOGOUT', 'NOOP', 'AUTHENTICATE'].includes(verb);
+      const needAuth = !['CAPABILITY', 'LOGIN', 'LOGOUT', 'NOOP', 'AUTHENTICATE', 'STARTTLS'].includes(verb);
       if (needAuth && !identity) { send(`${tag} BAD Not logged in`); return; }
       switch (verb) {
         case 'CAPABILITY':
@@ -1050,9 +1173,34 @@ export function startImapServer(options: {
         case 'LOGOUT':
           send('* BYE NovaMail IMAP signing off');
           send(`${tag} OK LOGOUT completed`);
-          socket.end();
+          stream.end();
           return;
+        case 'STARTTLS': {
+          if (!tlsOptions) {
+            send(`${tag} BAD STARTTLS is not configured (set NOVAMAIL_TLS_CERT_FILE and NOVAMAIL_TLS_KEY_FILE)`);
+            return;
+          }
+          if (secure) { send(`${tag} BAD TLS already active`); return; }
+          if (identity) { send(`${tag} BAD STARTTLS is only available before login`); return; }
+          await new Promise<void>((resolve) => {
+            stream.write(`${tag} OK Begin TLS negotiation now\r\n`, () => resolve());
+          });
+          upgradeToTls();
+          return;
+        }
+        case 'AUTHENTICATE': {
+          if (tlsOptions && !secure) {
+            send(`${tag} NO [PRIVACYREQUIRED] STARTTLS required before authentication`);
+            return;
+          }
+          send(`${tag} BAD AUTHENTICATE is not built; use LOGIN`);
+          return;
+        }
         case 'LOGIN': {
+          if (tlsOptions && !secure) {
+            send(`${tag} NO [PRIVACYREQUIRED] STARTTLS required before LOGIN`);
+            return;
+          }
           const [user, password] = imapTokens(rest);
           const candidate = user ? await store.authenticate(user) : null;
           const ok = candidate && password !== undefined
@@ -1252,7 +1400,7 @@ export function startImapServer(options: {
       await handleCommand(tag, verb, rest);
     }
 
-    socket.on('data', (chunk: string) => {
+    function onData(chunk: string): void {
       buffer += chunk;
       const drain = async (): Promise<void> => {
         for (;;) {
@@ -1291,8 +1439,28 @@ export function startImapServer(options: {
       busy = busy.then(drain).catch(() => {
         if (!socket.destroyed) send('* BAD Internal error');
       });
-    });
-    socket.on('error', () => undefined);
+    }
+    function attach(next: net.Socket): void {
+      stream = next;
+      next.setEncoding('latin1');
+      next.on('data', onData);
+      next.on('error', () => undefined);
+    }
+    function upgradeToTls(): void {
+      stream.removeListener('data', onData);
+      buffer = '';
+      identity = null;
+      selected = null;
+      pendingAppend = null;
+      const secureSocket = new tls.TLSSocket(socket, {
+        isServer: true,
+        secureContext: tls.createSecureContext(tlsOptions!),
+      });
+      secure = true;
+      secureSocket.on('error', () => socket.destroy());
+      attach(secureSocket as unknown as net.Socket);
+    }
+    attach(socket);
   });
   return listenHandle(server, options.port);
 }
@@ -1308,18 +1476,30 @@ export interface RelayDeps {
   connect?: (host: string, port: number) => net.Socket;
   port?: number;
   timeoutMs?: number;
+  /** Opportunistic STARTTLS when the MX advertises it (default on). A
+   *  failed TLS handshake fails that MX attempt and the mail stays queued
+   *  for retry — it never silently downgrades to plaintext. */
+  starttls?: boolean;
+  tlsRejectUnauthorized?: boolean;
+  tlsCa?: string | Buffer;
+  /** Sign queued mail from the DKIM domain at relay time if unsigned. */
+  dkim?: MailDkimOptions | null;
 }
 
 function smtpClientExchange(socket: net.Socket, timeoutMs: number): {
   readReply(): Promise<{ code: number; text: string }>;
   command(line: string): Promise<{ code: number; text: string }>;
+  write(data: string | Buffer): void;
+  upgradeToTls(servername: string, deps: RelayDeps): Promise<void>;
+  end(): void;
 } {
-  socket.setEncoding('latin1');
+  let stream: net.Socket = socket;
   let buffer = '';
-  const waiters: ((reply: { code: number; text: string }) => void)[] = [];
+  const waiters: { resolve: (r: { code: number; text: string }) => void;
+    reject: (e: Error) => void; timer: NodeJS.Timeout }[] = [];
   const replies: { code: number; text: string }[] = [];
   let partial: string[] = [];
-  socket.on('data', (chunk: string) => {
+  const onData = (chunk: string) => {
     buffer += chunk;
     let index: number;
     while ((index = buffer.indexOf('\n')) >= 0) {
@@ -1332,25 +1512,58 @@ function smtpClientExchange(socket: net.Socket, timeoutMs: number): {
         const reply = { code: Number(match[1]), text: partial.join(' ') };
         partial = [];
         const waiter = waiters.shift();
-        if (waiter) waiter(reply);
+        if (waiter) { clearTimeout(waiter.timer); waiter.resolve(reply); }
         else replies.push(reply);
       }
     }
-  });
+  };
+  const attach = (next: net.Socket) => {
+    stream = next;
+    next.setEncoding('latin1');
+    next.on('data', onData);
+  };
+  attach(socket);
+  const failWaiters = (error: Error) => {
+    while (waiters.length) {
+      const waiter = waiters.shift()!;
+      clearTimeout(waiter.timer);
+      waiter.reject(error);
+    }
+  };
+  socket.once('error', (error) => failWaiters(error));
+  socket.once('close', () => failWaiters(new Error('SMTP relay connection closed')));
   const readReply = () => new Promise<{ code: number; text: string }>((resolve, reject) => {
     const ready = replies.shift();
     if (ready) { resolve(ready); return; }
     const timer = setTimeout(() => reject(new Error('SMTP relay timeout')), timeoutMs);
-    waiters.push((reply) => { clearTimeout(timer); resolve(reply); });
-    socket.once('error', (error) => { clearTimeout(timer); reject(error); });
-    socket.once('close', () => { clearTimeout(timer); reject(new Error('SMTP relay connection closed')); });
+    waiters.push({ resolve, reject, timer });
   });
   return {
     readReply,
     command: async (line: string) => {
-      socket.write(`${line}\r\n`);
+      stream.write(`${line}\r\n`);
       return readReply();
     },
+    write: (data) => { stream.write(data as any); },
+    end: () => stream.end(),
+    upgradeToTls: (servername, deps) => new Promise<void>((resolve, reject) => {
+      stream.removeListener('data', onData);
+      buffer = '';
+      partial = [];
+      const secureSocket = tls.connect({
+        socket,
+        servername,
+        rejectUnauthorized: deps.tlsRejectUnauthorized !== false,
+        ca: deps.tlsCa,
+      });
+      const timer = setTimeout(() => reject(new Error('STARTTLS handshake timeout')), timeoutMs);
+      secureSocket.once('secureConnect', () => {
+        clearTimeout(timer);
+        attach(secureSocket as unknown as net.Socket);
+        resolve();
+      });
+      secureSocket.once('error', (error) => { clearTimeout(timer); reject(error); });
+    }),
   };
 }
 
@@ -1380,18 +1593,26 @@ export async function deliverViaMx(item: QueuedMail, deps: RelayDeps = {}): Prom
       let reply = await client.command(`EHLO ${HOSTNAME()}`);
       if (reply.code >= 400) reply = await client.command(`HELO ${HOSTNAME()}`);
       if (reply.code >= 400) throw new Error(`EHLO rejected ${reply.code} ${reply.text}`);
+      if (deps.starttls !== false && /\bSTARTTLS\b/i.test(reply.text)) {
+        reply = await client.command('STARTTLS');
+        if (reply.code !== 220) throw new Error(`STARTTLS rejected ${reply.code} ${reply.text}`);
+        await client.upgradeToTls(host.exchange, deps);
+        reply = await client.command(`EHLO ${HOSTNAME()}`);
+        if (reply.code >= 400) throw new Error(`EHLO after STARTTLS rejected ${reply.code} ${reply.text}`);
+      }
       reply = await client.command(`MAIL FROM:<${item.envelopeFrom}>`);
       if (reply.code >= 400) throw new Error(`MAIL FROM rejected ${reply.code} ${reply.text}`);
       reply = await client.command(`RCPT TO:<${item.recipient}>`);
       if (reply.code >= 400) throw new Error(`RCPT TO rejected ${reply.code} ${reply.text}`);
       reply = await client.command('DATA');
       if (reply.code !== 354) throw new Error(`DATA rejected ${reply.code} ${reply.text}`);
-      socket.write(dotStuff(item.raw));
-      socket.write('.\r\n');
+      const raw = maybeDkimSign(item.raw, item.envelopeFrom, deps.dkim);
+      client.write(dotStuff(raw));
+      client.write('.\r\n');
       reply = await client.readReply();
       if (reply.code >= 400) throw new Error(`message rejected ${reply.code} ${reply.text}`);
       await client.command('QUIT').catch(() => undefined);
-      socket.end();
+      client.end();
       return;
     } catch (error) {
       lastError = error instanceof Error ? error : new Error(String(error));
@@ -1456,17 +1677,25 @@ export function registerNovaMailRoutes(app: Express, deps: NovaMailDeps): {
   const smtpPort = Number(process.env.NOVAMAIL_SMTP_PORT || 0);
   const submissionPort = Number(process.env.NOVAMAIL_SUBMISSION_PORT || 0);
   const imapPort = Number(process.env.NOVAMAIL_IMAP_PORT || 0);
+  const tlsConfig = loadMailTlsFromEnv();
+  if (tlsConfig.error) console.error('[novamail]', tlsConfig.error);
+  const dkimConfig = loadMailDkimFromEnv();
+  if (dkimConfig.error) console.error('[novamail]', dkimConfig.error);
   const smtp = startSmtpServer({
     store, verifyPassword: deps.verifyPassword, port: smtpPort, submission: false,
+    tls: tlsConfig.tls,
   });
   const submission = startSmtpServer({
     store, verifyPassword: deps.verifyPassword, port: submissionPort, submission: true,
+    tls: tlsConfig.tls, dkim: dkimConfig.dkim,
   });
-  const imap = startImapServer({ store, verifyPassword: deps.verifyPassword, port: imapPort });
+  const imap = startImapServer({
+    store, verifyPassword: deps.verifyPassword, port: imapPort, tls: tlsConfig.tls,
+  });
   const relayEnabled = process.env.NOVAMAIL_RELAY === '1';
   if (relayEnabled) {
     const timer = setInterval(() => {
-      runRelayOnce(store).catch((error) =>
+      runRelayOnce(store, { dkim: dkimConfig.dkim }).catch((error) =>
         console.error('[novamail] relay pass failed:', error.message));
     }, 60_000);
     timer.unref();
@@ -1495,12 +1724,29 @@ export function registerNovaMailRoutes(app: Express, deps: NovaMailDeps): {
           state: relayEnabled ? 'enabled' : 'not-enabled',
           enable: 'Set NOVAMAIL_RELAY=1 and restart; queued mail then delivers to recipient MX hosts',
           queued: counts.queued,
+          starttls: 'opportunistic when the MX advertises it; failed TLS keeps mail queued, never plaintext downgrade',
         },
+        starttls: tlsConfig.tls
+          ? { state: 'configured', detail: 'STARTTLS advertised on SMTP, submission and IMAP; AUTH/LOGIN require TLS first' }
+          : { state: 'not-configured', detail: tlsConfig.error || 'Set NOVAMAIL_TLS_CERT_FILE and NOVAMAIL_TLS_KEY_FILE (PEM) and restart; until then listeners are plain text — private network or TLS proxy only' },
+        dkim: dkimConfig.dkim
+          ? {
+            state: 'configured', domain: dkimConfig.dkim.domain,
+            selector: dkimConfig.dkim.selector,
+            dnsRecord: dkimDnsRecord(dkimConfig.dkim.domain, dkimConfig.dkim.selector,
+              crypto.createPublicKey(dkimConfig.dkim.privateKeyPem)
+                .export({ type: 'spki', format: 'pem' }).toString()),
+            detail: 'Authenticated submission mail from this domain is signed rsa-sha256 relaxed/relaxed; publish dnsRecord as a TXT record',
+          }
+          : { state: 'not-configured', detail: dkimConfig.error || 'Set NOVAMAIL_DKIM_DOMAIN, NOVAMAIL_DKIM_SELECTOR and NOVAMAIL_DKIM_PRIVATE_KEY_FILE and restart' },
         pop3: 'not-built', caldav: 'not-built', carddav: 'not-built',
         activesync: 'not-claimed', mapi: 'not-claimed', ews: 'not-claimed',
       },
-      limits: 'Plain SMTP/IMAP (no STARTTLS yet — private network or TLS-terminating proxy). ' +
-        'No DKIM signing yet. Shared mailboxes without an owning directory user cannot log in. ' +
+      limits: (tlsConfig.tls
+        ? 'STARTTLS configured for SMTP/submission/IMAP. '
+        : 'Plain SMTP/IMAP until TLS files are configured — private network or TLS-terminating proxy. ') +
+        (dkimConfig.dkim ? 'DKIM signing configured. ' : 'No DKIM signing until configured. ') +
+        'Shared mailboxes without an owning directory user cannot log in. ' +
         'External mail is queued until the relay delivers it; it is never reported sent early. ' +
         'No Exchange equivalence is claimed.',
     });
@@ -1522,7 +1768,7 @@ export function registerNovaMailRoutes(app: Express, deps: NovaMailDeps): {
   }));
 
   app.post('/api/novamail/relay/run', deps.requireAdmin, wrap(async (_req, res) => {
-    const result = await runRelayOnce(store);
+    const result = await runRelayOnce(store, { dkim: dkimConfig.dkim });
     res.json(result);
   }));
 

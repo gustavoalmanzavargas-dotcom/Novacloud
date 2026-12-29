@@ -328,3 +328,269 @@ test('outbound relay delivers queued mail to the MX and marks sent only after ac
     await mx.close();
   }
 });
+
+// --- STARTTLS + DKIM. The cert/key below are a throwaway self-signed
+// pair for localhost generated only for these tests — never used by any
+// deployment; production TLS/DKIM keys come from operator env files. ---
+import tls from 'node:tls';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { loadMailDkimFromEnv, loadMailTlsFromEnv } from '../server/novamail.ts';
+import { dkimDnsRecord, dkimSign, dkimVerify } from '../server/novamailCore.ts';
+
+const TEST_TLS = {
+  cert: `-----BEGIN CERTIFICATE-----
+MIIDJTCCAg2gAwIBAgIUSgPXYLt+MLAKK8+z8mWhcowi1OIwDQYJKoZIhvcNAQEL
+BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIyOTE3NTcwOFoXDTM2MTIy
+NjE3NTcwOFowFDESMBAGA1UEAwwJbG9jYWxob3N0MIIBIjANBgkqhkiG9w0BAQEF
+AAOCAQ8AMIIBCgKCAQEAynfpDDpCfzmh0UHzzeRu83BEeopzQb+/Z9ZPD3jPwVd+
+wF8FtJ0nm7Rhnb+Ywvnh85N0lXxsT7gXx76EDhJzTn4JFy7/T9yKGJpjy226L4wr
+OMbImh8bNErFCP6rms52RmmUVD0LBpydKcL4y3Eqrbds2wPg2qKyVtsL0yKk7SDF
+PL8MOQrd39l31QYNtL/E1PIW4EXMxHmvUv+MiN1xmAXgyda/FqReXijnRfY5FpFU
+nKjNZ+BStTM8kWTEQUVY2FfXF5EJfcIz/wavMYrTB5TsWc/KFHJznV4ZP7RL5ngv
+c+a6p8rjQ8Gu65B7TX21V+k9FSnmBbaINnrp5mFXvQIDAQABo28wbTAdBgNVHQ4E
+FgQUUOUcapt36SXUJUN8svoXXch1x2EwHwYDVR0jBBgwFoAUUOUcapt36SXUJUN8
+svoXXch1x2EwDwYDVR0TAQH/BAUwAwEB/zAaBgNVHREEEzARgglsb2NhbGhvc3SH
+BH8AAAEwDQYJKoZIhvcNAQELBQADggEBAMeBeaGjHsZLpL1c3tVBcZ7Of8fuOizj
+j4DaAmI8+yfEPs1lmtwjybjStg6Xkn/4//S1n2OweugHKnPHbqOOCF2CdEE+/fVv
+8jjUV4p0XFpHRh9rFqH9dxBriVzI6crAD9ZOQs29K2wn3x6Sja+Q3lOWsPfttvC0
+mr9syi16EA6VUf5RoqKuFX6ZLlbJwCVhCBl933tLuNJFx7uU7CVecvafqdlRTvb+
+XDd1Ho81FyrEroly7MiR5ZySGAMgQJ+SsapGdwWkcWLuCBzkDVN51pPjHcI97rzJ
+Tc2I9VP6jcr7TXdvzwPw4Z9Mc5bn+1l8yWGtA5bZzInE3AAOLya83gw=
+-----END CERTIFICATE-----`,
+  key: `-----BEGIN PRIVATE KEY-----
+MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQDKd+kMOkJ/OaHR
+QfPN5G7zcER6inNBv79n1k8PeM/BV37AXwW0nSebtGGdv5jC+eHzk3SVfGxPuBfH
+voQOEnNOfgkXLv9P3IoYmmPLbbovjCs4xsiaHxs0SsUI/quaznZGaZRUPQsGnJ0p
+wvjLcSqtt2zbA+DaorJW2wvTIqTtIMU8vww5Ct3f2XfVBg20v8TU8hbgRczEea9S
+/4yI3XGYBeDJ1r8WpF5eKOdF9jkWkVScqM1n4FK1MzyRZMRBRVjYV9cXkQl9wjP/
+Bq8xitMHlOxZz8oUcnOdXhk/tEvmeC9z5rqnyuNDwa7rkHtNfbVX6T0VKeYFtog2
+eunmYVe9AgMBAAECgf9hJX0si3JcmR/gx+8IsL02Zn0fpE6pEtfu0BAfMa3S7FMP
+pTLs9nrgECzGWVLIOshaQZDZflnPO7AtUbxgWXn6BNStIF+1x0Z7h5iv2HZSr264
+T1Ob9PuYm5zu3ph4Lu2RMMIlqSR2h67hMCvaxvHeEvn9cbRHM3QJOLueaCu6RU7/
+CayBmgHXprslVUYYgaVv4CPvPhzg/e+hIo4f5Cx2rTKZ/O2jnHL8r+s1xeu4fTr0
+stFfnNVzvQT4EwuVdN5OZXkmOd2rVejO2FfYD+U1dakF578nJDoibXOFZLFaXCKy
+99ip+Aocowp3NwYt7aAZ31faRkFc+b9mYiQZCqECgYEA7k0TwiTS5cJgxSJ/c2Cc
+8s9QWPJ47Wb4HedpTRSmQxuVqVmII2ENAqfd0PunQBjQ8FRFynnRDLyFdQjVZRiw
+oar8HcE74REqAJDN9NpgwhHE16QHUTPH5ik46IRlHxBBlL7eMnDdmUW672DClk3/
+tYCcwq0M7gtCr4yW1Bv+f9ECgYEA2YGH2iOfc+PT5i5lxYyEngloRGdFTkPuVAhx
+ZBR1FW6CSk+dvi4KfvAEbE0I4bs/Rzg1od456cmiuTT/4nnbrOdV7mMd5Zpfaw4r
+NqWEOhP80KovEvtMUoXiqsKUjDF1JupPTDHBGTHDCw05P4fBGSMGxrPwSEcVe3wd
+UC9u4C0CgYEAusuYbVrIJmoTyPOdzCczX/G6Hb8To6RPYcF//XfuTDRXQIR5/qGY
+vTgw3BwnokrRnVGx02FhyQYN5wuhmrmb215Yekp6UZZOwlq/1utHZVjgX9ioE7Lv
+Qy+U+E6vpYXsolhrfEaUrgzG19WVMpS5mODUAJX9yKry/wDJSkMXX8ECgYEAut6w
+y1fjvPu2qIKgaZOKtQS8EljvkIiIkKYYVbXFyj4BrrqseiKwXdL02d9tjBMGELhY
+S9PTyeq05Y6FchzkAa9XgtKhcwyogh/QPMkDy6o0gUpV22cQca4ZykAWxEQRtPeG
+XZ45mt3IBwy7bLvDyUbwoXMjM9XuvQMrZCL8jZkCgYAucARXMugGLobmgBp/3NCf
+iQHSnK9oKs/iohCtc5JPdJ5eVEBSG/nZXcmJANStlOamySCuu9LyydHEc9Ik7bKV
+6/kJu9cMM2rWqyvH7W6wBZAeP3cL8kNVfAV9xWb2815ghxZpwRvY/KOu+2bltYnR
+hqlW2Yawx5kn/6Eo7bRdhA==
+-----END PRIVATE KEY-----`,
+};
+
+function dkimKeys() {
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  return {
+    privateKeyPem: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    publicKeyPem: publicKey.export({ type: 'spki', format: 'pem' }),
+  };
+}
+
+test('DKIM sign/verify round-trip, tamper fails, DNS record renders', () => {
+  const { privateKeyPem, publicKeyPem } = dkimKeys();
+  const raw = Buffer.from(
+    'From: Alice <alice@example.com>\r\nTo: bob@elsewhere.example\r\n' +
+    'Subject: signed hello\r\nDate: Tue, 29 Dec 2026 12:00:00 -0500\r\n' +
+    'Message-ID: <dk1@example.com>\r\n\r\nBody stays intact.\r\n');
+  const signed = dkimSign(raw, { domain: 'example.com', selector: 'nova', privateKeyPem });
+  assert.match(signed.toString(), /^DKIM-Signature: v=1; a=rsa-sha256; c=relaxed\/relaxed; d=example\.com; s=nova;/);
+  assert.equal(dkimVerify(signed, publicKeyPem).valid, true);
+  const tampered = Buffer.from(signed.toString().replace('intact', 'changed'));
+  assert.equal(dkimVerify(tampered, publicKeyPem).valid, false);
+  const record = dkimDnsRecord('example.com', 'nova', publicKeyPem);
+  assert.equal(record.name, 'nova._domainkey.example.com');
+  assert.match(record.value, /^v=DKIM1; k=rsa; p=MIIB/);
+});
+
+test('STARTTLS submission: AUTH refused before TLS, DKIM-signed mail queues after', async () => {
+  const store = seedStore();
+  const { privateKeyPem, publicKeyPem } = dkimKeys();
+  const submission = startSmtpServer({
+    store, verifyPassword, port: 0, submission: true, tls: TEST_TLS,
+    dkim: { domain: 'example.com', selector: 'nova', privateKeyPem },
+  });
+  const port = await listenEphemeral(submission);
+  try {
+    const plain = await smtpSession(port, [
+      'EHLO tester',
+      `AUTH PLAIN ${Buffer.from('\0alice@example.com\0alice-pw').toString('base64')}`,
+      'STARTTLS',
+    ]);
+    assert.ok(plain.some((l) => l === '250-STARTTLS'), plain.join('|'));
+    assert.ok(!plain.some((l) => l.includes('AUTH LOGIN')), 'AUTH not advertised pre-TLS');
+    assert.ok(plain.some((l) => l.startsWith('530 Must issue a STARTTLS')));
+    assert.ok(plain.some((l) => l.startsWith('220 2.0.0')));
+
+    // Full TLS session with a real TLS client socket.
+    const socket = net.connect(port, '127.0.0.1');
+    socket.setEncoding('latin1');
+    const lines = []; const waiters = [];
+    let buffer = '';
+    const feed = (chunk) => {
+      buffer += chunk;
+      let index;
+      while ((index = buffer.indexOf('\n')) >= 0) {
+        lines.push(buffer.slice(0, index).replace(/\r$/, ''));
+        buffer = buffer.slice(index + 1);
+      }
+      while (waiters.length && lines.length) waiters.shift()(lines.shift());
+    };
+    socket.on('data', feed);
+    const next = () => (lines.length ? Promise.resolve(lines.shift())
+      : new Promise((res) => waiters.push(res)));
+    const untilFinal = async () => {
+      const seen = [];
+      for (;;) { const line = await next(); seen.push(line); if (/^\d{3} /.test(line)) return seen; }
+    };
+    await next(); // greeting
+    socket.write('EHLO tester\r\n'); await untilFinal();
+    socket.write('STARTTLS\r\n');
+    assert.match(await next(), /^220 /);
+    socket.removeListener('data', feed);
+    const secure = tls.connect({ socket, servername: 'localhost', rejectUnauthorized: false });
+    secure.setEncoding('latin1');
+    secure.on('data', feed);
+    await new Promise((res, rej) => { secure.once('secureConnect', res); secure.once('error', rej); });
+    const send = async (line) => { secure.write(`${line}\r\n`); return untilFinal(); };
+    const ehlo = await send('EHLO tester');
+    assert.ok(ehlo.some((l) => l.includes('AUTH LOGIN PLAIN')));
+    assert.ok(!ehlo.some((l) => l.includes('STARTTLS')), 'no STARTTLS re-advertised');
+    const auth = await send(`AUTH PLAIN ${Buffer.from('\0alice@example.com\0alice-pw').toString('base64')}`);
+    assert.ok(auth.some((l) => l.startsWith('235')));
+    await send('MAIL FROM:<alice@example.com>');
+    await send('RCPT TO:<bob@elsewhere.example>');
+    await send('DATA');
+    secure.write('From: alice@example.com\r\nTo: bob@elsewhere.example\r\nSubject: tls signed\r\n' +
+      'Date: Tue, 29 Dec 2026 12:00:00 -0500\r\nMessage-ID: <tls1@example.com>\r\n\r\nSecret body.\r\n.\r\n');
+    assert.ok((await untilFinal()).some((l) => l.startsWith('250 OK')));
+    await send('QUIT');
+    secure.destroy();
+
+    const queued = await store.dueQueue(10);
+    assert.equal(queued.length, 1);
+    assert.match(queued[0].raw.toString(), /DKIM-Signature:/);
+    assert.equal(dkimVerify(queued[0].raw, publicKeyPem).valid, true);
+    const sent = await store.listMessages(
+      (await store.authenticate('alice@example.com')).mailboxId, 'Sent');
+    assert.equal(sent.length, 1);
+    assert.match(sent[0].raw.toString(), /DKIM-Signature:/);
+  } finally {
+    await submission.close();
+  }
+});
+
+test('STARTTLS IMAP: LOGINDISABLED before TLS, LOGIN works after', async () => {
+  const store = seedStore();
+  const imap = startImapServer({ store, verifyPassword, port: 0, tls: TEST_TLS });
+  const port = await listenEphemeral(imap);
+  try {
+    const socket = net.connect(port, '127.0.0.1');
+    socket.setEncoding('latin1');
+    const lines = []; const waiters = [];
+    let buffer = '';
+    const feed = (chunk) => {
+      buffer += chunk;
+      let index;
+      while ((index = buffer.indexOf('\n')) >= 0) {
+        lines.push(buffer.slice(0, index).replace(/\r$/, ''));
+        buffer = buffer.slice(index + 1);
+      }
+      while (waiters.length && lines.length) waiters.shift()(lines.shift());
+    };
+    socket.on('data', feed);
+    const next = () => (lines.length ? Promise.resolve(lines.shift())
+      : new Promise((res) => waiters.push(res)));
+    assert.match(await next(), /STARTTLS LOGINDISABLED/);
+    socket.write('a1 LOGIN alice@example.com alice-pw\r\n');
+    assert.match(await next(), /^a1 NO \[PRIVACYREQUIRED\]/);
+    socket.write('a2 STARTTLS\r\n');
+    assert.match(await next(), /^a2 OK Begin TLS/);
+    socket.removeListener('data', feed);
+    const secure = tls.connect({ socket, servername: 'localhost', rejectUnauthorized: false });
+    secure.setEncoding('latin1');
+    secure.on('data', feed);
+    await new Promise((res, rej) => { secure.once('secureConnect', res); secure.once('error', rej); });
+    secure.write('a3 CAPABILITY\r\n');
+    assert.match(await next(), /AUTH=PLAIN/);
+    assert.match(await next(), /^a3 OK/);
+    secure.write('a4 LOGIN alice@example.com alice-pw\r\n');
+    assert.match(await next(), /^a4 OK/);
+    secure.write('a5 LOGOUT\r\n');
+    await next(); await next();
+    secure.destroy();
+  } finally {
+    await imap.close();
+  }
+});
+
+test('relay uses STARTTLS when the MX advertises it and DKIM-signs queued mail', async () => {
+  const mxStore = createMemoryMailStore({
+    domains: ['elsewhere.example'],
+    mailboxes: [{ address: 'bob@elsewhere.example', passwordHash: 'plain:bob-pw' }],
+  });
+  const mx = startSmtpServer({ store: mxStore, verifyPassword, port: 0, submission: false, tls: TEST_TLS });
+  const mxPort = await listenEphemeral(mx);
+  const store = seedStore();
+  const { privateKeyPem, publicKeyPem } = dkimKeys();
+  try {
+    await store.queueOutbound('alice@example.com', 'bob@elsewhere.example', Buffer.from(
+      'From: alice@example.com\r\nTo: bob@elsewhere.example\r\nSubject: relay tls\r\n' +
+      'Date: Tue, 29 Dec 2026 12:00:00 -0500\r\nMessage-ID: <r1@example.com>\r\n\r\nRelay body.\r\n'));
+    const result = await runRelayOnce(store, {
+      resolveMx: async () => [{ exchange: 'localhost', priority: 10 }],
+      connect: (host, port) => net.connect(mxPort, '127.0.0.1'),
+      tlsRejectUnauthorized: false,
+      dkim: { domain: 'example.com', selector: 'nova', privateKeyPem },
+    });
+    assert.deepEqual(
+      { attempted: result.attempted, sent: result.sent, failed: result.failed },
+      { attempted: 1, sent: 1, failed: 0 });
+    const bob = await mxStore.authenticate('bob@elsewhere.example');
+    const inbox = await mxStore.listMessages(bob.mailboxId, 'INBOX');
+    assert.equal(inbox.length, 1);
+    assert.match(inbox[0].raw.toString(), /with ESMTPS id/);
+    assert.equal(dkimVerify(inbox[0].raw, publicKeyPem).valid, true);
+  } finally {
+    await mx.close();
+  }
+});
+
+test('TLS/DKIM env loaders: unset is honest, partial config errors, files load', () => {
+  assert.deepEqual(loadMailTlsFromEnv({}), { tls: null, error: null });
+  assert.match(loadMailTlsFromEnv({ NOVAMAIL_TLS_CERT_FILE: '/nope.pem' }).error, /both/);
+  assert.deepEqual(loadMailDkimFromEnv({}), { dkim: null, error: null });
+  assert.match(loadMailDkimFromEnv({ NOVAMAIL_DKIM_DOMAIN: 'example.com' }).error, /together/);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'novamail-env-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'cert.pem'), TEST_TLS.cert);
+    fs.writeFileSync(path.join(dir, 'key.pem'), TEST_TLS.key);
+    const { privateKeyPem } = dkimKeys();
+    fs.writeFileSync(path.join(dir, 'dkim.pem'), privateKeyPem);
+    const tlsLoaded = loadMailTlsFromEnv({
+      NOVAMAIL_TLS_CERT_FILE: path.join(dir, 'cert.pem'),
+      NOVAMAIL_TLS_KEY_FILE: path.join(dir, 'key.pem'),
+    });
+    assert.equal(tlsLoaded.error, null);
+    assert.ok(tlsLoaded.tls.cert.length > 0);
+    const dkimLoaded = loadMailDkimFromEnv({
+      NOVAMAIL_DKIM_DOMAIN: 'Example.COM', NOVAMAIL_DKIM_SELECTOR: 'nova',
+      NOVAMAIL_DKIM_PRIVATE_KEY_FILE: path.join(dir, 'dkim.pem'),
+    });
+    assert.equal(dkimLoaded.error, null);
+    assert.equal(dkimLoaded.dkim.domain, 'example.com');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
