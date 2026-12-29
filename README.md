@@ -51,6 +51,18 @@ LightNas stack integration, and versioned Terms acceptance. Parity states
 are honest — partial and not-built items are labeled, never simulated.
 See [docs/HYBRID.md](docs/HYBRID.md).
 
+## NovaGate identity + Nova Horizon
+
+NovaGate is the identity authority inside NovaCloud: SAML 2.0 IdP with
+assertion signing, LDAP directory server (opt-in), Kerberos principal
+registry (KDC protocol not built yet), RSAT-style journaled operations with
+both-ways replication between instances, and the managed graph database
+service that provisions Horus's graph instance. **Nova Horizon** (`/horizon`)
+is the separate suite entrance running on NovaCloud — one login, app tiles
+with real status, Needs attention / Suite health panels, Settings with
+Terms and About. *Endless solutions. Endless support.* See
+[docs/NOVAGATE-HORIZON.md](docs/NOVAGATE-HORIZON.md).
+
 ## Licensing
 
 NovaCloud is privately developed proprietary software. Source availability in this repository does **not** grant permission to copy, redistribute, modify, sublicense, resell, host for third parties, or deploy the software outside expressly authorized development/evaluation use.

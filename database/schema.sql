@@ -831,3 +831,124 @@ ALTER TABLE sharing_links ADD COLUMN IF NOT EXISTS revoked_at TIMESTAMPTZ;
 ALTER TABLE sharing_links ADD COLUMN IF NOT EXISTS access_count INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE sharing_links ADD COLUMN IF NOT EXISTS last_accessed_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS site_documents_library_idx ON site_documents(library_id) WHERE deleted_at IS NULL;
+
+-- ===========================================================================
+-- NovaGate (identity authority) + replication + graph service + Nova Horizon.
+-- NovaCloud is the infrastructure cloud; Nova Horizon is the suite entrance
+-- running on it. SAML signing, LDAP directory protocol, RSAT-style journaled
+-- operations with both-ways replication, Kerberos principal registry (KDC
+-- wire protocol not built — status API says so), managed graph instances.
+-- ===========================================================================
+
+-- Suite apps beyond the original stack kinds (HorusSupport, Nexus CRM).
+ALTER TABLE stack_services DROP CONSTRAINT IF EXISTS stack_services_kind_check;
+ALTER TABLE stack_services ADD CONSTRAINT stack_services_kind_check
+  CHECK (kind IN ('horus','horussupport','workspace','nexusrmm','nexuscrm','novamdm','lightnas','novamail','sites','reforge','managed-sql','novacloud'));
+
+-- Append-only directory change journal: every RSAT/LDAP/console/peer write.
+CREATE TABLE IF NOT EXISTS directory_changes (
+  seq BIGSERIAL PRIMARY KEY,
+  change_id UUID NOT NULL UNIQUE,
+  origin TEXT NOT NULL,
+  entity_type TEXT NOT NULL CHECK (entity_type IN ('user','group','ou','policy','device')),
+  entity_id TEXT NOT NULL,
+  op TEXT NOT NULL CHECK (op IN ('create','update','delete','password-reset','policy-refresh')),
+  base_version INTEGER NOT NULL DEFAULT 0,
+  version INTEGER NOT NULL DEFAULT 1,
+  payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+  actor TEXT NOT NULL DEFAULT 'system',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS directory_changes_entity_idx ON directory_changes(entity_type, entity_id, seq);
+
+CREATE TABLE IF NOT EXISTS directory_entity_versions (
+  entity_type TEXT NOT NULL,
+  entity_id TEXT NOT NULL,
+  version INTEGER NOT NULL DEFAULT 1,
+  origin TEXT NOT NULL DEFAULT 'local',
+  tombstone BOOLEAN NOT NULL DEFAULT FALSE,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (entity_type, entity_id)
+);
+
+-- Replication peers: other NovaCloud instances / on-prem NovaGate sites.
+-- Shared secret is shown once; only its hash is stored. Payloads are
+-- HMAC-SHA256 signed with the secret itself (peer presents it per sync).
+CREATE TABLE IF NOT EXISTS replication_peers (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  name TEXT NOT NULL UNIQUE,
+  base_url TEXT,
+  secret_hash TEXT NOT NULL,
+  direction TEXT NOT NULL DEFAULT 'both' CHECK (direction IN ('both','pull-only','push-only')),
+  status TEXT NOT NULL DEFAULT 'registered' CHECK (status IN ('registered','online','offline','disabled')),
+  last_sync_at TIMESTAMPTZ,
+  last_pulled_seq BIGINT NOT NULL DEFAULT 0,
+  last_pushed_seq BIGINT NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- gpupdate-style forced policy refresh queue (RSAT "Group Policy Update").
+CREATE TABLE IF NOT EXISTS policy_refresh_queue (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  device_id UUID REFERENCES devices(id) ON DELETE CASCADE,
+  tenant_id UUID REFERENCES tenants(id) ON DELETE CASCADE,
+  requested_by TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'console' CHECK (source IN ('console','rsat','ldap','replication')),
+  status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','delivered','applied','failed','expired')),
+  detail TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  completed_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS policy_refresh_queue_status_idx ON policy_refresh_queue(status, created_at);
+
+-- Kerberos principals: real RFC 3962 AES256 keys, encrypted at rest with the
+-- same host key scheme as OIDC signing keys. KDC protocol server: not built.
+CREATE TABLE IF NOT EXISTS kerberos_principals (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID REFERENCES tenants(id) ON DELETE CASCADE,
+  principal TEXT NOT NULL,
+  realm TEXT NOT NULL,
+  user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+  key_encrypted TEXT NOT NULL,
+  kvno INTEGER NOT NULL DEFAULT 1,
+  enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (realm, principal)
+);
+
+-- Managed graph database service (provisions Horus's graph instance).
+CREATE TABLE IF NOT EXISTS graph_instances (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID REFERENCES tenants(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  purpose TEXT NOT NULL DEFAULT 'general' CHECK (purpose IN ('general','horus','identity','assets')),
+  mode TEXT NOT NULL DEFAULT 'standalone' CHECK (mode IN ('standalone','hybrid')),
+  status TEXT NOT NULL DEFAULT 'ready' CHECK (status IN ('ready','disabled')),
+  api_key_hash TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (tenant_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS graph_nodes (
+  instance_id UUID NOT NULL REFERENCES graph_instances(id) ON DELETE CASCADE,
+  node_id TEXT NOT NULL,
+  labels TEXT[] NOT NULL DEFAULT '{}',
+  properties JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (instance_id, node_id)
+);
+
+CREATE TABLE IF NOT EXISTS graph_edges (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  instance_id UUID NOT NULL REFERENCES graph_instances(id) ON DELETE CASCADE,
+  from_node TEXT NOT NULL,
+  to_node TEXT NOT NULL,
+  type TEXT NOT NULL DEFAULT 'RELATED',
+  properties JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (instance_id, from_node, to_node, type)
+);
+CREATE INDEX IF NOT EXISTS graph_edges_from_idx ON graph_edges(instance_id, from_node);
+CREATE INDEX IF NOT EXISTS graph_edges_to_idx ON graph_edges(instance_id, to_node);
