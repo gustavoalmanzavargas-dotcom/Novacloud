@@ -763,6 +763,27 @@ CREATE TABLE IF NOT EXISTS managed_sql_logins (
   UNIQUE (instance_id, username)
 );
 
+-- Managed SQL data plane: each database is a real schema beside the instance
+-- schema; each login is a real PostgreSQL role (role_name) granted only on
+-- its own instance's schemas. Backups are real snapshot schemas copied table
+-- by table (data only: indexes/constraints/views/sequences are not copied,
+-- and the API says so); checksum covers the table inventory + row counts.
+ALTER TABLE managed_sql_databases ADD COLUMN IF NOT EXISTS schema_name TEXT;
+ALTER TABLE managed_sql_logins ADD COLUMN IF NOT EXISTS role_name TEXT;
+CREATE TABLE IF NOT EXISTS managed_sql_backups (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  instance_id UUID NOT NULL REFERENCES managed_sql_instances(id) ON DELETE CASCADE,
+  schema_name TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'succeeded' CHECK (status IN ('succeeded','failed','restore-tested','restored')),
+  table_count INTEGER NOT NULL DEFAULT 0,
+  row_count BIGINT NOT NULL DEFAULT 0,
+  checksum TEXT,
+  detail TEXT,
+  restore_tested_at TIMESTAMPTZ,
+  restored_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 -- Stack registry (Horus SIEM/EDR, Nexus Workspace Teams, RMM, MDM, LightNas…) -
 CREATE TABLE IF NOT EXISTS stack_services (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

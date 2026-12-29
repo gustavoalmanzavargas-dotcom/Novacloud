@@ -21,7 +21,7 @@ partial, and what is not built. The same states are served live by
 | Exchange → NovaMail | Mail domains (DKIM selector, SPF/DMARC status), mailboxes (user/shared/room/equipment, quota, retention, legal hold, cloud/onprem/hybrid location), aliases, distribution lists | **Partial** — SMTP/IMAP/POP3/CalDAV/CardDAV protocol servers are **not built** (`GET /api/hybrid/mail/status` says so); ActiveSync/MAPI/EWS not claimed. Repo decision (new NovaMail repo vs in-NovaCloud) still Gustavo's |
 | SharePoint → Nova Sites | Sites (team/communication/project), members (user/group, owner/member/visitor, enforced on every document operation), libraries with **real blob upload/download** (content-addressed sha256 dedup in PostgreSQL, 25 MiB default cap via `NOVA_SITES_MAX_UPLOAD_BYTES`), versioning (or in-place overwrite when off), check-out/check-in/discard with holder + checkout-required enforcement, version restore, soft-delete/recycle, typed lists + items, hashed sharing links that actually resolve (`GET /api/shared/:token`, download, edit-link content write; view links cannot edit; revoked/expired → 410; access counted) | **Partial** — no real-time coauthoring (needs a WOPI editor decision), no SharePoint API/SPFx compatibility, no sync client, blobs live in PostgreSQL (object-store/LightNas tiering later). Product name still Gustavo's |
 | File/OneDrive + Backup → LightNas | Backup targets (local/LightNas/S3/SMB/NFS/NovaCloud, immutable flag), backup jobs (share/VM/container/DB/mail/sites/SQL, schedule, retention, encryption, verify-after-backup), backup runs incl. `verified`/`restore-tested` states, LightNas stack registration + health probe + capability verification endpoint | **Unverified** — LightNas SMB shares, its own backup engine and Veeam interop are not proven until tested on a real LightNas; `GET /api/hybrid/lightnas/verify` reports only what LightNas itself reports. Veeam model is standard SMB/NFS/S3 repository targets; no native Veeam API claim |
-| SQL → Azure SQL | Managed SQL, PostgreSQL-first: real schema provisioning on the NovaCloud database, instance registry (tier/storage/HA mode/backup policy/firewall rules), live metrics (schema size, tables, connections) | **Partial** — single-node (no HA claim), no T-SQL/Azure SQL compatibility; MySQL/MariaDB return 501 not-built; SQL Server would need a licensed image supplied by the operator |
+| SQL → Azure SQL | Managed SQL, PostgreSQL-first data plane: instance = real schema on the NovaCloud database, databases = real sub-schemas, logins = real PostgreSQL roles (password shown once) granted only on their own instance's schemas, validated firewall allow-list CIDRs (IPv4/IPv6) with default-deny `firewall-check` decision, validated backup policy, snapshot backups (real copied schemas) with restore-test + confirmed restore, instance/database/login delete with confirm, live metrics (schema size vs storage limit, tables, databases/logins/backups, connections) | **Partial** — single-node (no HA claim), no T-SQL/Azure SQL compatibility; MySQL/MariaDB return 501 not-built; SQL Server would need a licensed image supplied by the operator; firewall rules are a decision API for gateways/agents — direct PostgreSQL network access is still governed by `pg_hba.conf`/host firewall, which NovaCloud does not rewrite; snapshots copy table data only (indexes/constraints/views/sequences not copied) and the checksum covers table inventory + row counts, not row content; login creation needs `CREATEROLE` on the NovaCloud database user |
 | SIEM/EDR → Horus | Stack-service registry, first-party OIDC client registration (SSO with groups/roles claims), real health probe with stored detail | **Integration** — security data stays in Horus; NovaCloud shows no placeholder incidents/metrics |
 | Skype → Teams | Nexus Workspace stack registration + OIDC SSO + health probe | **Integration** — chat/video stays in Nexus Workspace |
 | Hybrid | Sites (onprem/cloud), sync agents with one-time enrollment codes → agent key (hashed, shown once, revocable by status), idempotent push (duplicate keys acknowledged, not re-applied), per-attribute conflict detection into an admin resolution queue (base value kept, never silent overwrite), outbound queue pull/ack, queue/agent status with staleness | **Partial** — unproven until an on-prem sync agent runs against it; passwords never sync in plaintext |
@@ -70,9 +70,22 @@ recommended before commercial reliance.
   effective members, device policy-results/inventory/update reports,
   collection recompute, device compliance, update compliance + ring gate,
   provisioning match/runs, sync enroll/push/pull/ack/status, stack health
-  check, LightNas verify, mail/SAML status, managed SQL + metrics, terms
+  check, LightNas verify, mail/SAML status, terms
   current/status/accept, OIDC discovery/authorize/token/userinfo/JWKS/
   end-session.
+- Managed SQL data plane: `POST/GET /api/hybrid/managed-sql`,
+  `PATCH/DELETE /api/hybrid/managed-sql/:id` (delete needs
+  `?confirm=<instance name>` and drops its schemas/logins),
+  `GET .../:id/metrics`, `POST .../:id/firewall-check` (`{ip}` →
+  default-deny decision), `GET/POST .../:id/databases` +
+  `DELETE .../:id/databases/:databaseId?confirm=<name>`,
+  `GET/POST .../:id/logins` (real role, password shown once) +
+  `DELETE .../:id/logins/:loginId`, `GET/POST .../:id/backups`,
+  `POST .../:id/backups/:backupId/restore-test` (probe-schema restore +
+  checksum match) and `POST .../:id/backups/:backupId/restore`
+  (`{confirm: "<instance name>"}`). Invalid firewall CIDRs, sizing,
+  backup policy, database/login names and privileges are rejected with
+  400 before anything is provisioned.
 - Migration is additive (`database/schema.sql`, idempotent): existing
   users/resources/hosts/jobs keep working; login accepts email or UPN.
 
@@ -82,12 +95,18 @@ recommended before commercial reliance.
 validation, RSoP precedence matrix, collection rules, compliance
 unknown-state, PKCE, RS256 JWT/JWK, claims mapping, sync
 idempotency/conflicts, ring gate, provisioning match, task-sequence
-validation, sites path/checkout/sharing gates and the terms gate. The
+validation, sites path/checkout/sharing gates, the terms gate, and managed-SQL firewall CIDR validation/default-deny (IPv4+IPv6), create/patch sizing + backup-policy validation, database/login naming + privileges, and backup checksum determinism. The
 Sites data plane was proven against real PostgreSQL (PGlite WASM build,
 schema applied twice; 31 checks: membership enforcement, traversal
 rejection, checkout-required + holder blocking, version download/restore,
 blob dedup, sharing resolve/download/view-only/revoke/410, soft-delete/
-recycle, metadata-only fabrication refused). Schema + routes were additionally proven
+recycle, metadata-only fabrication refused). The managed-SQL data plane was proven against real PostgreSQL (PGlite,
+schema applied twice; 46 checks: invalid CIDR/sizing rejected with nothing
+provisioned, MySQL 501, instance/database schemas and login role really in
+the catalog, login grants scoped to its instance, default-deny firewall
+decisions, snapshot backup → mutate → restore-test checksum match →
+confirmed restore with data back, confirm-gated deletes dropping schemas
+and roles, SAML/NovaMail status still honestly not-built). Schema + routes were additionally proven
 against real PostgreSQL (migration applied twice; full OIDC flow incl.
 code replay and refresh-reuse family revocation; sync enroll/push
 duplicate/conflict) during development.

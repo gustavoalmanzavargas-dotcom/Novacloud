@@ -22,7 +22,9 @@ import {
   randomToken, resolveEffectivePolicy, ringPromotionGate, sha256Hex,
   downloadFilename, evaluateDocumentWrite, evaluateSharingLink,
   normalizeDocumentPath, signJwtRs256, siteRoleAllows,
-  validatePolicySettings, validateTaskSequence,
+  managedSqlBackupChecksum, sqlFirewallAllows, sqlLoginRoleName,
+  validateManagedSqlCreate, validateManagedSqlPatch, validatePolicySettings,
+  validateSqlObjectName, validateSqlPrivileges, validateTaskSequence,
   verifyJwtRs256, wouldCreateGroupCycle,
   type GroupMemberEdge, type PolicyLinkInput,
 } from './hybridCore';
@@ -182,7 +184,7 @@ export function registerHybridRoutes(app: Express, deps: HybridDeps): void {
         { row: 'Exchange -> NovaMail', state: 'partial', detail: 'Domains/mailboxes/aliases/lists/quotas/legal-hold administration. SMTP/IMAP/POP3/CalDAV/CardDAV servers not built yet.' },
         { row: 'SharePoint -> Nova Sites', state: 'partial', detail: 'Sites/members/libraries with real blob upload/download, versioning, check-out/check-in, restore, soft-delete and resolvable/revocable sharing links (membership-enforced). No real-time coauthoring (needs WOPI editor decision), no SPFx/API compatibility, no sync client yet.' },
         { row: 'File/OneDrive + Backup -> LightNas', state: 'unverified', detail: 'Backup targets/jobs/runs + stack registry/health. LightNas SMB shares, own backup engine and Veeam interop are unverified until tested on a real LightNas; standard SMB/NFS/S3 target model only.' },
-        { row: 'SQL -> managed SQL', state: 'partial', detail: 'PostgreSQL-first provisioning (real schemas), registry, metrics. No T-SQL/Azure SQL compatibility; MySQL/MariaDB/SQL Server not provisioned.' },
+        { row: 'SQL -> managed SQL', state: 'partial', detail: 'PostgreSQL-first: real instance/database schemas, real login roles scoped to their instance, validated firewall CIDRs with default-deny check, snapshot backups with restore-test/restore, metrics. Single-node (no HA), no T-SQL/Azure SQL compatibility; MySQL/MariaDB/SQL Server not provisioned; pg_hba/host firewall still govern direct network access.' },
         { row: 'SIEM/EDR -> Horus', state: 'integration', detail: 'Stack registry, first-party OIDC client registration, real health probe. Security data stays in Horus; nothing placeholder here.' },
         { row: 'Skype -> Teams (Nexus Workspace)', state: 'integration', detail: 'Stack registry + OIDC SSO registration + health probe; chat/video stays in Nexus Workspace.' },
         { row: 'Hybrid on-prem + cloud', state: 'partial', detail: 'Sites/sync agents with enrollment codes, idempotent queue, tombstone-capable operations, conflict queue. Unproven until an on-prem sync agent runs against it.' },
@@ -712,6 +714,59 @@ export function registerHybridRoutes(app: Express, deps: HybridDeps): void {
   }));
 
   // -------------------------------------------------------------- Managed SQL
+  // PostgreSQL-first data plane: an instance is a real schema, a database is
+  // a real sub-schema, a login is a real PostgreSQL role granted only on its
+  // own instance's schemas, and a backup is a real snapshot schema. Firewall
+  // rules are validated allow-list CIDRs with a default-deny decision
+  // endpoint; direct network access to PostgreSQL itself is still governed
+  // by pg_hba.conf / the host firewall, which NovaCloud does not rewrite —
+  // the API says so instead of claiming enforcement it does not perform.
+  const sqlIdent = (ident: string): string => `"${ident.replace(/"/g, '""')}"`;
+  const isNovaSqlSchema = (schema: string): boolean => /^nova_sql_[a-z0-9_]+$/.test(schema);
+
+  const getSqlInstance = async (id: string): Promise<any | null> => {
+    const r = await q('SELECT * FROM managed_sql_instances WHERE id = $1', [id]);
+    return r.rows[0] || null;
+  };
+
+  const listSchemaTables = async (schema: string): Promise<Array<{ name: string; rowCount: number }>> => {
+    const r = await q('SELECT tablename FROM pg_tables WHERE schemaname = $1 ORDER BY tablename', [schema]);
+    const tables: Array<{ name: string; rowCount: number }> = [];
+    for (const row of r.rows) {
+      const counted = await q(`SELECT COUNT(*)::bigint AS n FROM ${sqlIdent(schema)}.${sqlIdent(String(row.tablename))}`);
+      tables.push({ name: String(row.tablename), rowCount: Number(counted.rows[0].n) });
+    }
+    return tables;
+  };
+
+  const copySchemaTables = async (
+    fromSchema: string, toSchema: string,
+  ): Promise<Array<{ name: string; rowCount: number }>> => {
+    const tables = await listSchemaTables(fromSchema);
+    for (const table of tables) {
+      await q(`CREATE TABLE ${sqlIdent(toSchema)}.${sqlIdent(table.name)} AS SELECT * FROM ${sqlIdent(fromSchema)}.${sqlIdent(table.name)}`);
+    }
+    return listSchemaTables(toSchema);
+  };
+
+
+  // DROP ROLE refuses while the role holds grants/default privileges, so
+  // revoke everything NovaCloud granted first. Objects the login itself
+  // created still block the drop (reported honestly by callers) — deleting
+  // a login must never silently delete its tables.
+  const dropSqlLoginRole = async (role: string, schemas: string[]): Promise<void> => {
+    for (const schema of schemas.filter(isNovaSqlSchema)) {
+      await q(`ALTER DEFAULT PRIVILEGES IN SCHEMA ${sqlIdent(schema)} REVOKE SELECT, INSERT, UPDATE, DELETE ON TABLES FROM ${sqlIdent(role)}`).catch(() => undefined);
+      await q(`REVOKE ALL ON ALL TABLES IN SCHEMA ${sqlIdent(schema)} FROM ${sqlIdent(role)}`).catch(() => undefined);
+      await q(`REVOKE ALL ON SCHEMA ${sqlIdent(schema)} FROM ${sqlIdent(role)}`).catch(() => undefined);
+    }
+    const dbName = await q('SELECT current_database() AS name').catch(() => null);
+    if (dbName?.rows[0]?.name) {
+      await q(`REVOKE CONNECT ON DATABASE ${sqlIdent(String(dbName.rows[0].name))} FROM ${sqlIdent(role)}`).catch(() => undefined);
+    }
+    await q(`DROP ROLE IF EXISTS ${sqlIdent(role)}`);
+  };
+
   app.get('/api/hybrid/managed-sql', requireAuth, wrap(async (_req, res) => {
     const r = await q('SELECT * FROM managed_sql_instances ORDER BY created_at DESC');
     res.json(r.rows);
@@ -724,43 +779,354 @@ export function registerHybridRoutes(app: Express, deps: HybridDeps): void {
         error: `Managed ${engine} provisioning is not built yet. PostgreSQL is the supported engine; SQL Server would need a licensed image supplied by the operator. No T-SQL/Azure SQL compatibility is claimed.`,
       });
     }
-    const name = String(req.body?.name || '').trim();
-    if (!name) return res.status(400).json({ error: 'name is required' });
+    const errors = validateManagedSqlCreate(req.body || {});
+    if (errors.length) return res.status(400).json({ error: errors.join('; '), errors });
+    const name = String(req.body.name).trim();
     const id = crypto.randomUUID();
     const schema = `nova_sql_${id.replace(/-/g, '').slice(0, 24)}`;
-    await q(`CREATE SCHEMA "${schema}"`);
-    const version = await q('SHOW server_version');
+    // Endpoint reflects the database NovaCloud is actually connected to.
+    let endpoint = '127.0.0.1';
+    let port = 5432;
+    try {
+      const url = new URL(String(process.env.DATABASE_URL || ''));
+      if (url.hostname) endpoint = url.hostname;
+      if (url.port) port = Number(url.port);
+    } catch { /* no DATABASE_URL: local default, as documented */ }
+    await q(`CREATE SCHEMA ${sqlIdent(schema)}`);
+    try {
+      const version = await q('SHOW server_version');
+      const r = await q(
+        `INSERT INTO managed_sql_instances
+           (id, tenant_id, name, engine, version, size_tier, storage_gb, status, endpoint, port, schema_name, ha_mode, backup_policy, firewall_rules)
+         VALUES ($1, $2, $3, 'postgresql', $4, $5, $6, 'running', $7, $8, $9, 'single', $10, $11)
+         RETURNING *`,
+        [id, req.body?.tenant_id || null, name, String(version.rows[0]?.server_version || ''),
+         String(req.body?.size_tier || 'single'), Number(req.body?.storage_gb ?? 20), endpoint, port, schema,
+         JSON.stringify(req.body?.backup_policy || { snapshots: 'manual' }),
+         JSON.stringify(req.body?.firewall_rules || [])]);
+      await audit(req, 'managed-sql.create', id);
+      res.status(201).json({
+        ...r.rows[0],
+        note: 'Single-node PostgreSQL schema on this NovaCloud database. HA is single (no replica) unless a standby is separately provisioned and failover-tested. Firewall rules default-deny via the firewall-check decision; pg_hba.conf/host firewall still govern direct PostgreSQL network access.',
+      });
+    } catch (error) {
+      await q(`DROP SCHEMA IF EXISTS ${sqlIdent(schema)} CASCADE`).catch(() => undefined);
+      throw error;
+    }
+  }));
+
+  app.patch('/api/hybrid/managed-sql/:id', requireAdmin, wrap(async (req, res) => {
+    const inst = await getSqlInstance(req.params.id);
+    if (!inst) return res.status(404).json({ error: 'Instance not found' });
+    const errors = validateManagedSqlPatch(req.body || {});
+    if (errors.length) return res.status(400).json({ error: errors.join('; '), errors });
+    const sets: string[] = [];
+    const params: unknown[] = [req.params.id];
+    const add = (column: string, value: unknown) => { params.push(value); sets.push(`${column} = $${params.length}`); };
+    if (req.body.storage_gb !== undefined) add('storage_gb', Number(req.body.storage_gb));
+    if (req.body.size_tier !== undefined) add('size_tier', String(req.body.size_tier));
+    if (req.body.firewall_rules !== undefined) add('firewall_rules', JSON.stringify(req.body.firewall_rules));
+    if (req.body.backup_policy !== undefined) add('backup_policy', JSON.stringify(req.body.backup_policy));
     const r = await q(
-      `INSERT INTO managed_sql_instances
-         (id, tenant_id, name, engine, version, size_tier, storage_gb, status, endpoint, port, schema_name, ha_mode, backup_policy, firewall_rules)
-       VALUES ($1, $2, $3, 'postgresql', $4, $5, $6, 'running', '127.0.0.1', 5432, $7, 'single', $8, $9)
-       RETURNING *`,
-      [id, req.body?.tenant_id || null, name, String(version.rows[0]?.server_version || ''),
-       String(req.body?.size_tier || 'single'), Number(req.body?.storage_gb || 20), schema,
-       JSON.stringify(req.body?.backup_policy || { snapshots: 'manual' }),
-       JSON.stringify(req.body?.firewall_rules || [])]);
-    await audit(req, 'managed-sql.create', id);
-    res.status(201).json({
-      ...r.rows[0],
-      note: 'Single-node PostgreSQL schema on this NovaCloud database. HA is single (no replica) unless a standby is separately provisioned and failover-tested.',
-    });
+      `UPDATE managed_sql_instances SET ${sets.join(', ')} WHERE id = $1 RETURNING *`, params);
+    await audit(req, 'managed-sql.update', req.params.id);
+    res.json(r.rows[0]);
+  }));
+
+  app.delete('/api/hybrid/managed-sql/:id', requireAdmin, wrap(async (req, res) => {
+    const inst = await getSqlInstance(req.params.id);
+    if (!inst) return res.status(404).json({ error: 'Instance not found' });
+    if (String(req.query.confirm || '') !== String(inst.name)) {
+      return res.status(400).json({ error: 'Deleting an instance drops its schemas and logins. Repeat with ?confirm=<instance name>.' });
+    }
+    const warnings: string[] = [];
+    const schemas = await q(
+      `SELECT schema_name FROM managed_sql_databases WHERE instance_id = $1
+       UNION SELECT schema_name FROM managed_sql_backups WHERE instance_id = $1`, [req.params.id]);
+    const instanceSchemas = [String(inst.schema_name), ...schemas.rows.map((row) => String(row.schema_name))];
+    const logins = await q('SELECT role_name FROM managed_sql_logins WHERE instance_id = $1', [req.params.id]);
+    for (const login of logins.rows) {
+      if (login.role_name) {
+        await dropSqlLoginRole(String(login.role_name), instanceSchemas)
+          .catch((e: any) => warnings.push(`login role ${login.role_name}: ${e.message}`));
+      }
+    }
+    for (const row of [...schemas.rows, { schema_name: inst.schema_name }]) {
+      const schema = String(row.schema_name || '');
+      if (isNovaSqlSchema(schema)) await q(`DROP SCHEMA IF EXISTS ${sqlIdent(schema)} CASCADE`);
+    }
+    await q('DELETE FROM managed_sql_instances WHERE id = $1', [req.params.id]);
+    await audit(req, 'managed-sql.delete', req.params.id);
+    res.json({ deleted: true, warnings });
   }));
 
   app.get('/api/hybrid/managed-sql/:id/metrics', requireAuth, wrap(async (req, res) => {
-    const inst = await q('SELECT * FROM managed_sql_instances WHERE id = $1', [req.params.id]);
-    if (!inst.rows[0]) return res.status(404).json({ error: 'Instance not found' });
-    const schema = String(inst.rows[0].schema_name || '');
+    const inst = await getSqlInstance(req.params.id);
+    if (!inst) return res.status(404).json({ error: 'Instance not found' });
+    const schema = String(inst.schema_name || '');
     const size = await q(
       `SELECT COALESCE(SUM(pg_total_relation_size(quote_ident(schemaname) || '.' || quote_ident(tablename))), 0)::bigint AS bytes,
               COUNT(*)::int AS tables
          FROM pg_tables WHERE schemaname = $1`, [schema]);
     const conns = await q(
       `SELECT COUNT(*)::int AS connections FROM pg_stat_activity WHERE datname = current_database()`);
+    const counts = await q(
+      `SELECT (SELECT COUNT(*)::int FROM managed_sql_databases WHERE instance_id = $1) AS databases,
+              (SELECT COUNT(*)::int FROM managed_sql_logins WHERE instance_id = $1) AS logins,
+              (SELECT COUNT(*)::int FROM managed_sql_backups WHERE instance_id = $1) AS backups`,
+      [req.params.id]);
+    const storageBytes = Number(size.rows[0].bytes);
+    const storageLimitBytes = Number(inst.storage_gb) * 1024 * 1024 * 1024;
     res.json({
       instanceId: req.params.id, schema,
-      storageBytes: Number(size.rows[0].bytes), tables: size.rows[0].tables,
+      storageBytes, tables: size.rows[0].tables,
+      storageLimitBytes, overStorageLimit: storageBytes > storageLimitBytes,
       databaseConnections: conns.rows[0].connections,
-      haMode: inst.rows[0].ha_mode,
+      databases: counts.rows[0].databases, logins: counts.rows[0].logins,
+      backups: counts.rows[0].backups,
+      firewallRules: Array.isArray(inst.firewall_rules) ? inst.firewall_rules.length : 0,
+      haMode: inst.ha_mode,
+    });
+  }));
+
+  app.post('/api/hybrid/managed-sql/:id/firewall-check', requireAuth, wrap(async (req, res) => {
+    const inst = await getSqlInstance(req.params.id);
+    if (!inst) return res.status(404).json({ error: 'Instance not found' });
+    const decision = sqlFirewallAllows(inst.firewall_rules, req.body?.ip);
+    res.json({
+      ...decision,
+      note: 'Decision for gateways/agents. Direct PostgreSQL network access is governed by pg_hba.conf and the host firewall; NovaCloud does not rewrite either.',
+    });
+  }));
+
+  // Databases: real sub-schemas beside the instance schema.
+  app.get('/api/hybrid/managed-sql/:id/databases', requireAuth, wrap(async (req, res) => {
+    const inst = await getSqlInstance(req.params.id);
+    if (!inst) return res.status(404).json({ error: 'Instance not found' });
+    const r = await q(
+      'SELECT id, instance_id, name, schema_name, created_at FROM managed_sql_databases WHERE instance_id = $1 ORDER BY created_at',
+      [req.params.id]);
+    res.json(r.rows);
+  }));
+
+  app.post('/api/hybrid/managed-sql/:id/databases', requireAdmin, wrap(async (req, res) => {
+    const inst = await getSqlInstance(req.params.id);
+    if (!inst) return res.status(404).json({ error: 'Instance not found' });
+    const errors = validateSqlObjectName('database', req.body?.name);
+    if (errors.length) return res.status(400).json({ error: errors.join('; '), errors });
+    const existingDb = await q(
+      'SELECT id FROM managed_sql_databases WHERE instance_id = $1 AND name = $2',
+      [req.params.id, req.body.name]);
+    if (existingDb.rows[0]) return res.status(409).json({ error: `Database "${req.body.name}" already exists on this instance` });
+    const schema = `${inst.schema_name}_${req.body.name}`.slice(0, 63);
+    await q(`CREATE SCHEMA ${sqlIdent(schema)}`);
+    try {
+      const r = await q(
+        `INSERT INTO managed_sql_databases (instance_id, name, schema_name)
+         VALUES ($1, $2, $3) RETURNING id, instance_id, name, schema_name, created_at`,
+        [req.params.id, req.body.name, schema]);
+      await audit(req, 'managed-sql.database.create', r.rows[0].id);
+      res.status(201).json(r.rows[0]);
+    } catch (error) {
+      await q(`DROP SCHEMA IF EXISTS ${sqlIdent(schema)} CASCADE`).catch(() => undefined);
+      throw error;
+    }
+  }));
+
+  app.delete('/api/hybrid/managed-sql/:id/databases/:databaseId', requireAdmin, wrap(async (req, res) => {
+    const r = await q(
+      'SELECT * FROM managed_sql_databases WHERE id = $1 AND instance_id = $2',
+      [req.params.databaseId, req.params.id]);
+    if (!r.rows[0]) return res.status(404).json({ error: 'Database not found' });
+    if (String(req.query.confirm || '') !== String(r.rows[0].name)) {
+      return res.status(400).json({ error: 'Deleting a database drops its schema and data. Repeat with ?confirm=<database name>.' });
+    }
+    const schema = String(r.rows[0].schema_name || '');
+    if (isNovaSqlSchema(schema)) await q(`DROP SCHEMA IF EXISTS ${sqlIdent(schema)} CASCADE`);
+    await q('DELETE FROM managed_sql_databases WHERE id = $1', [req.params.databaseId]);
+    await audit(req, 'managed-sql.database.delete', req.params.databaseId);
+    res.json({ deleted: true });
+  }));
+
+  // Logins: real PostgreSQL roles, granted only on their instance's schemas.
+  app.get('/api/hybrid/managed-sql/:id/logins', requireAuth, wrap(async (req, res) => {
+    const inst = await getSqlInstance(req.params.id);
+    if (!inst) return res.status(404).json({ error: 'Instance not found' });
+    const r = await q(
+      'SELECT id, instance_id, username, role_name, privileges, created_at FROM managed_sql_logins WHERE instance_id = $1 ORDER BY created_at',
+      [req.params.id]);
+    res.json(r.rows);
+  }));
+
+  app.post('/api/hybrid/managed-sql/:id/logins', requireAdmin, wrap(async (req, res) => {
+    const inst = await getSqlInstance(req.params.id);
+    if (!inst) return res.status(404).json({ error: 'Instance not found' });
+    const errors = [
+      ...validateSqlObjectName('login', req.body?.username),
+      ...validateSqlPrivileges(req.body?.privileges),
+    ];
+    if (errors.length) return res.status(400).json({ error: errors.join('; '), errors });
+    const username = String(req.body.username);
+    const existingLogin = await q(
+      'SELECT id FROM managed_sql_logins WHERE instance_id = $1 AND username = $2',
+      [req.params.id, username]);
+    if (existingLogin.rows[0]) return res.status(409).json({ error: `Login "${username}" already exists on this instance` });
+    const privileges: string[] = req.body?.privileges || ['connect', 'read'];
+    const role = sqlLoginRoleName(String(inst.schema_name), username);
+    const password = randomToken(24);
+    const dbSchemas = await q(
+      'SELECT schema_name FROM managed_sql_databases WHERE instance_id = $1', [req.params.id]);
+    const schemas = [String(inst.schema_name), ...dbSchemas.rows.map((row) => String(row.schema_name))]
+      .filter(isNovaSqlSchema);
+    try {
+      await q(`CREATE ROLE ${sqlIdent(role)} LOGIN PASSWORD '${password.replace(/'/g, "''")}'`);
+    } catch (error: any) {
+      return res.status(501).json({
+        error: `Could not create a real PostgreSQL login role (${error.message}). The NovaCloud database user needs CREATEROLE for managed-SQL logins; no registry-only login was created.`,
+      });
+    }
+    try {
+      const dbName = await q('SELECT current_database() AS name');
+      await q(`GRANT CONNECT ON DATABASE ${sqlIdent(String(dbName.rows[0].name))} TO ${sqlIdent(role)}`);
+      for (const schema of schemas) {
+        await q(`GRANT USAGE${privileges.includes('write') ? ', CREATE' : ''} ON SCHEMA ${sqlIdent(schema)} TO ${sqlIdent(role)}`);
+        if (privileges.includes('read') || privileges.includes('write')) {
+          await q(`GRANT SELECT ON ALL TABLES IN SCHEMA ${sqlIdent(schema)} TO ${sqlIdent(role)}`);
+          await q(`ALTER DEFAULT PRIVILEGES IN SCHEMA ${sqlIdent(schema)} GRANT SELECT ON TABLES TO ${sqlIdent(role)}`);
+        }
+        if (privileges.includes('write')) {
+          await q(`GRANT INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${sqlIdent(schema)} TO ${sqlIdent(role)}`);
+          await q(`ALTER DEFAULT PRIVILEGES IN SCHEMA ${sqlIdent(schema)} GRANT INSERT, UPDATE, DELETE ON TABLES TO ${sqlIdent(role)}`);
+        }
+      }
+      const r = await q(
+        `INSERT INTO managed_sql_logins (instance_id, username, password_hash, privileges, role_name)
+         VALUES ($1, $2, $3, $4, $5)
+         RETURNING id, instance_id, username, role_name, privileges, created_at`,
+        [req.params.id, username, sha256Hex(password), privileges, role]);
+      await audit(req, 'managed-sql.login.create', r.rows[0].id);
+      res.status(201).json({
+        ...r.rows[0], password,
+        note: 'Password shown once. This is a real PostgreSQL role granted only on this instance\'s schemas; connect with role_name as the user and the instance schema as search_path.',
+      });
+    } catch (error) {
+      await q(`DROP ROLE IF EXISTS ${sqlIdent(role)}`).catch(() => undefined);
+      throw error;
+    }
+  }));
+
+  app.delete('/api/hybrid/managed-sql/:id/logins/:loginId', requireAdmin, wrap(async (req, res) => {
+    const r = await q(
+      'SELECT * FROM managed_sql_logins WHERE id = $1 AND instance_id = $2',
+      [req.params.loginId, req.params.id]);
+    if (!r.rows[0]) return res.status(404).json({ error: 'Login not found' });
+    const role = String(r.rows[0].role_name || '');
+    if (role) {
+      try {
+        const inst = await getSqlInstance(req.params.id);
+        const dbSchemas = await q(
+          'SELECT schema_name FROM managed_sql_databases WHERE instance_id = $1', [req.params.id]);
+        await dropSqlLoginRole(role, [
+          String(inst?.schema_name || ''),
+          ...dbSchemas.rows.map((row) => String(row.schema_name)),
+        ]);
+      } catch (error: any) {
+        return res.status(409).json({
+          error: `PostgreSQL refused to drop role ${role} (${error.message}). It likely owns objects; reassign or drop them first. The login registry row was kept.`,
+        });
+      }
+    }
+    await q('DELETE FROM managed_sql_logins WHERE id = $1', [req.params.loginId]);
+    await audit(req, 'managed-sql.login.delete', req.params.loginId);
+    res.json({ deleted: true });
+  }));
+
+  // Backups: real snapshot schemas (table data copied; indexes, constraints,
+  // views and sequences are not — stated in every response).
+  app.get('/api/hybrid/managed-sql/:id/backups', requireAuth, wrap(async (req, res) => {
+    const inst = await getSqlInstance(req.params.id);
+    if (!inst) return res.status(404).json({ error: 'Instance not found' });
+    const r = await q(
+      'SELECT * FROM managed_sql_backups WHERE instance_id = $1 ORDER BY created_at DESC', [req.params.id]);
+    res.json(r.rows);
+  }));
+
+  app.post('/api/hybrid/managed-sql/:id/backups', requireAdmin, wrap(async (req, res) => {
+    const inst = await getSqlInstance(req.params.id);
+    if (!inst) return res.status(404).json({ error: 'Instance not found' });
+    const backupId = crypto.randomUUID();
+    const schema = `nova_sql_bak_${backupId.replace(/-/g, '').slice(0, 24)}`;
+    await q(`CREATE SCHEMA ${sqlIdent(schema)}`);
+    try {
+      const copied = await copySchemaTables(String(inst.schema_name), schema);
+      const rowCount = copied.reduce((sum, t) => sum + t.rowCount, 0);
+      const r = await q(
+        `INSERT INTO managed_sql_backups (id, instance_id, schema_name, status, table_count, row_count, checksum, detail)
+         VALUES ($1, $2, $3, 'succeeded', $4, $5, $6, $7) RETURNING *`,
+        [backupId, req.params.id, schema, copied.length, rowCount,
+         managedSqlBackupChecksum(copied),
+         'Snapshot schema: table data copied; indexes/constraints/views/sequences not copied. Checksum covers table inventory + row counts, not row content.']);
+      await audit(req, 'managed-sql.backup.create', backupId);
+      res.status(201).json({ ...r.rows[0], tables: copied });
+    } catch (error) {
+      await q(`DROP SCHEMA IF EXISTS ${sqlIdent(schema)} CASCADE`).catch(() => undefined);
+      throw error;
+    }
+  }));
+
+  app.post('/api/hybrid/managed-sql/:id/backups/:backupId/restore-test', requireAdmin, wrap(async (req, res) => {
+    const r = await q(
+      'SELECT * FROM managed_sql_backups WHERE id = $1 AND instance_id = $2',
+      [req.params.backupId, req.params.id]);
+    if (!r.rows[0]) return res.status(404).json({ error: 'Backup not found' });
+    const backup = r.rows[0];
+    const probe = `nova_sql_probe_${crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`;
+    await q(`CREATE SCHEMA ${sqlIdent(probe)}`);
+    try {
+      const restored = await copySchemaTables(String(backup.schema_name), probe);
+      const checksum = managedSqlBackupChecksum(restored);
+      const ok = checksum === backup.checksum;
+      if (ok) {
+        await q(
+          `UPDATE managed_sql_backups SET status = 'restore-tested', restore_tested_at = NOW() WHERE id = $1`,
+          [req.params.backupId]);
+      }
+      await audit(req, 'managed-sql.backup.restore-test', req.params.backupId);
+      res.json({
+        restoreTested: ok, checksum, expectedChecksum: backup.checksum, tables: restored,
+        note: ok
+          ? 'Backup restored into a throwaway schema and its table inventory + row counts match the backup checksum. Probe schema dropped.'
+          : 'Restored inventory does not match the backup checksum; backup is NOT marked restore-tested.',
+      });
+    } finally {
+      await q(`DROP SCHEMA IF EXISTS ${sqlIdent(probe)} CASCADE`).catch(() => undefined);
+    }
+  }));
+
+  app.post('/api/hybrid/managed-sql/:id/backups/:backupId/restore', requireAdmin, wrap(async (req, res) => {
+    const inst = await getSqlInstance(req.params.id);
+    if (!inst) return res.status(404).json({ error: 'Instance not found' });
+    if (String(req.body?.confirm || '') !== String(inst.name)) {
+      return res.status(400).json({ error: 'Restore replaces the instance schema tables with the backup. Send {confirm: "<instance name>"}.' });
+    }
+    const r = await q(
+      'SELECT * FROM managed_sql_backups WHERE id = $1 AND instance_id = $2',
+      [req.params.backupId, req.params.id]);
+    if (!r.rows[0]) return res.status(404).json({ error: 'Backup not found' });
+    const backup = r.rows[0];
+    const current = await listSchemaTables(String(inst.schema_name));
+    for (const table of current) {
+      await q(`DROP TABLE IF EXISTS ${sqlIdent(String(inst.schema_name))}.${sqlIdent(table.name)} CASCADE`);
+    }
+    const restored = await copySchemaTables(String(backup.schema_name), String(inst.schema_name));
+    const checksum = managedSqlBackupChecksum(restored);
+    await q(
+      `UPDATE managed_sql_backups SET status = 'restored', restored_at = NOW() WHERE id = $1`,
+      [req.params.backupId]);
+    await audit(req, 'managed-sql.backup.restore', req.params.backupId);
+    res.json({
+      restored: true, checksum, matchesBackup: checksum === backup.checksum, tables: restored,
+      note: 'Instance schema tables replaced from the snapshot (data only; indexes/constraints/views/sequences were not in the snapshot).',
     });
   }));
 
