@@ -71,8 +71,16 @@ Real SMTP receive, authenticated submission (sender ownership enforced),
 IMAP4rev1 mailbox access and an outbound MX relay queue over the same
 PostgreSQL mailboxes the admin plane manages — opt-in by
 `NOVAMAIL_SMTP_PORT` / `NOVAMAIL_SUBMISSION_PORT` / `NOVAMAIL_IMAP_PORT` /
-`NOVAMAIL_RELAY=1`, plain text (no STARTTLS/DKIM yet), POP3/CalDAV/CardDAV
-not built. See [docs/NOVAMAIL.md](docs/NOVAMAIL.md).
+`NOVAMAIL_RELAY=1`, with STARTTLS and DKIM signing when the operator
+configures cert/key files, POP3/CalDAV/CardDAV not built. See [docs/NOVAMAIL.md](docs/NOVAMAIL.md).
+
+## Nova Sites WOPI host
+
+Nova Sites documents can be co-edited through a real WOPI host
+(CheckFileInfo/GetFile/PutFile/Lock over the Sites blob store,
+membership-enforced session tokens). No editor is bundled: point
+`NOVA_WOPI_EDITOR_URL` or `NOVA_WOPI_DISCOVERY_URL` at an external
+Collabora/OnlyOffice. See [docs/WOPI.md](docs/WOPI.md).
 
 ## Licensing
 
