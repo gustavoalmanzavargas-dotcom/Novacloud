@@ -79,7 +79,14 @@ export function invalidateClusterCache(): void {
 }
 
 // Session-user cache: 15s TTL; IAM role/active edits invalidate the entry.
-export interface SessionUser { id: string; email: string; role: string }
+export interface SessionUser {
+  id: string; email: string; role: string;
+  tenantId: string | null;
+  mustChangePassword: boolean;
+  totpEnabled: boolean;
+  emailVerified: boolean;
+  passwordChangedAt: string | null;
+}
 export const sessionUserCache: any = new NovaCache({ name: 'novacloud-session-users', maxEntries: 10000, defaultTtlMs: 15000 });
 export function cachedSessionUser(userId: string, loader: () => Promise<SessionUser | null>): Promise<SessionUser | null> {
   return sessionUserCache.getOrLoad(userId, loader, 15000);

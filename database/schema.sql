@@ -999,3 +999,27 @@ CREATE TABLE IF NOT EXISTS mail_outbound_queue (
 );
 CREATE INDEX IF NOT EXISTS mail_outbound_queue_due_idx
   ON mail_outbound_queue(status, next_attempt_at);
+
+-- Login-10 / user-11 audit (additive): email verification, TOTP replay
+-- guard, and single-use expiring auth tokens (password reset + email
+-- verification). Tokens are stored only as SHA-256 hashes.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified_at TIMESTAMPTZ;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_last_counter BIGINT;
+-- totp_secret now holds enc:v1: AES-GCM ciphertext (see server/authCore.ts),
+-- never the plaintext secret.
+CREATE TABLE IF NOT EXISTS auth_tokens (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  purpose TEXT NOT NULL CHECK (purpose IN ('password_reset', 'email_verify')),
+  token_hash TEXT NOT NULL UNIQUE,
+  expires_at TIMESTAMPTZ NOT NULL,
+  used_at TIMESTAMPTZ,
+  requested_ip INET,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS auth_tokens_user_purpose_idx
+  ON auth_tokens(user_id, purpose, created_at DESC);
+-- Terms acceptance with a NULL tenant: the table UNIQUE cannot dedupe NULLs,
+-- so two concurrent accepts could both insert. Partial index closes that.
+CREATE UNIQUE INDEX IF NOT EXISTS terms_acceptances_user_version_no_tenant_idx
+  ON terms_acceptances(user_id, version) WHERE tenant_id IS NULL;

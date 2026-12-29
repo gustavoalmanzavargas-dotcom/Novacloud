@@ -42,7 +42,7 @@ import {
 } from './types';
 
 export default function App() {
-  const [authState, setAuthState] = useState<'loading' | 'authenticated' | 'anonymous'>('loading');
+  const [authState, setAuthState] = useState<'loading' | 'authenticated' | 'anonymous' | 'secure'>('loading');
   // Navigation State
   const [activeView, setActiveView] = useState<ActiveView>('home');
   const [activeSubTab, setActiveSubTab] = useState<string | undefined>(undefined);
@@ -125,7 +125,16 @@ export default function App() {
         if (!response.ok) throw new Error('anonymous');
         return response.json();
       })
-      .then(async () => {
+      .then(async (data) => {
+        // Temporary-password / admin-2FA accounts finish securing the
+        // account before the console opens (server enforces the same).
+        const config: any = await fetch('/api/auth/config')
+          .then((r) => (r.ok ? r.json() : {})).catch(() => ({}));
+        if (data.user?.mustChangePassword
+            || (config.adminTotpRequired && data.user?.role === 'admin' && !data.user?.totpEnabled)) {
+          setAuthState('secure');
+          return;
+        }
         setAuthState('authenticated');
         await loadDashboard();
       })
@@ -199,8 +208,9 @@ export default function App() {
     return <div className="min-h-screen bg-slate-950 text-slate-300 flex items-center justify-center">Starting Cyverax Nova…</div>;
   }
 
-  if (authState === 'anonymous') {
-    return <LoginScreen onAuthenticated={async () => { setAuthState('authenticated'); await loadDashboard(); }} />;
+  if (authState === 'anonymous' || authState === 'secure') {
+    return <LoginScreen secureOnly={authState === 'secure'}
+      onAuthenticated={async () => { setAuthState('authenticated'); await loadDashboard(); }} />;
   }
 
   return (

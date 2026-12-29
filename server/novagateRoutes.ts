@@ -26,6 +26,7 @@ import {
   verifyReplicationPayload, verifySamlAssertion, xmlEscapeAttr,
   type BerNode, type DirectoryChange, type DirectoryEntityType, type DirectoryOp,
 } from './novagateCore';
+import { canAccessTenant, publicErrorMessage } from './authCore';
 
 type Handler = (req: Request, res: Response, next: NextFunction) => Promise<unknown> | unknown;
 
@@ -39,7 +40,13 @@ const wrap = (fn: (req: Request, res: Response) => Promise<unknown>): Handler =>
   (req, res) => Promise.resolve(fn(req, res)).catch((error: any) => {
     if (res.headersSent) return;
     const status = error?.code === '23505' ? 409 : error?.code === '23503' ? 400 : 500;
-    res.status(status).json({ error: error instanceof Error ? error.message : 'Request failed' });
+    if (status >= 500) console.error('novagate route failed', error);
+    const message = status === 409
+      ? 'That already exists or conflicts with an existing record'
+      : status === 400
+        ? 'That references a record that does not exist'
+        : publicErrorMessage(status, error);
+    res.status(status).json({ error: message });
   });
 
 function actorId(req: Request): string {
@@ -47,6 +54,7 @@ function actorId(req: Request): string {
 }
 
 const INSTANCE_ID = process.env.NOVAGATE_INSTANCE_ID || 'novacloud-local';
+const LDAP_DUMMY_HASH = bcrypt.hashSync('novagate-timing-equalizer', 12);
 const HORIZON_VERSION = '0.1.0';
 
 export function registerNovaGateRoutes(app: Express, deps: NovaGateDeps): { ldap: LdapServerHandle } {
@@ -352,14 +360,19 @@ export function registerNovaGateRoutes(app: Express, deps: NovaGateDeps): { ldap
   async function samlSso(req: Request, res: Response) {
     const userId = (req as any).session?.userId;
     if (!userId) return res.redirect(302, `/?returnTo=${encodeURIComponent(req.originalUrl)}`);
-    let spEntityId = String(req.query.sp || req.body?.sp || '');
-    let relayState = String(req.query.RelayState || req.body?.RelayState || '');
+    let spEntityId = String(req.query.sp || req.body?.sp || '').slice(0, 512);
+    let relayState = String(req.query.RelayState || req.body?.RelayState || '').slice(0, 512);
     const samlRequest = String(req.body?.SAMLRequest || req.query.SAMLRequest || '');
-    if (samlRequest && !spEntityId) {
+    let inResponseTo: string | undefined;
+    if (samlRequest) {
       try {
-        const xml = Buffer.from(samlRequest, 'base64').toString('utf8');
-        spEntityId = xml.match(/<saml2?:Issuer[^>]*>([^<]+)</)?.[1]
-          || xml.match(/<Issuer[^>]*>([^<]+)</)?.[1] || '';
+        const xml = Buffer.from(samlRequest, 'base64').toString('utf8').slice(0, 65536);
+        if (!spEntityId) {
+          spEntityId = xml.match(/<saml2?:Issuer[^>]*>([^<]+)</)?.[1]
+            || xml.match(/<Issuer[^>]*>([^<]+)</)?.[1] || '';
+        }
+        inResponseTo = xml.match(/<saml2?p?:AuthnRequest[^>]*\sID="([^"]+)"/)?.[1]
+          || xml.match(/<AuthnRequest[^>]*\sID="([^"]+)"/)?.[1];
       } catch { /* fall through to registry lookup failure below */ }
     }
     if (!spEntityId) return res.status(400).json({ error: 'sp (registered SP entityID) is required' });
@@ -371,16 +384,27 @@ export function registerNovaGateRoutes(app: Express, deps: NovaGateDeps): { ldap
       return res.status(409).json({ error: 'Service provider has no valid ACS URL registered' });
     }
     const user = await q(
-      'SELECT id, email, display_name, role, upn, tenant_id, department, job_title FROM users WHERE id = $1 AND active = TRUE',
+      `SELECT id, email, display_name, role, upn, tenant_id, department, job_title,
+              must_change_password, email_verified_at
+       FROM users WHERE id = $1 AND active = TRUE`,
       [userId]);
     const u = user.rows[0];
     if (!u) return res.status(401).json({ error: 'Authentication required' });
+    if (u.must_change_password) {
+      return res.status(403).json({ error: 'Change your temporary password before single sign-on' });
+    }
+    if (row.tenant_id && !canAccessTenant(
+      { role: u.role, tenantId: u.tenant_id ? String(u.tenant_id) : null },
+      String(row.tenant_id))) {
+      return res.status(403).json({ error: 'This application belongs to another tenant' });
+    }
     const groupIds = groupsForPrincipal(await loadEdges(), 'user', String(u.id));
     const groupNames = groupIds.length
       ? (await q('SELECT name FROM directory_groups WHERE id = ANY($1::uuid[])', [groupIds])).rows.map((r) => r.name)
       : [];
     const rawAttrs: Record<string, string[]> = {
-      email: [u.email], name: [u.display_name], upn: [u.upn || u.email],
+      email: [u.email], email_verified: [String(Boolean(u.email_verified_at))],
+      name: [u.display_name], upn: [u.upn || u.email],
       groups: groupNames, roles: [u.role],
       ...(u.department ? { department: [u.department] } : {}),
       ...(u.job_title ? { title: [u.job_title] } : {}),
@@ -395,7 +419,7 @@ export function registerNovaGateRoutes(app: Express, deps: NovaGateDeps): { ldap
     const { certBase64, privateKeyPem } = await signingCertificate();
     const signed = signSamlResponse({
       issuer: `${issuer}/saml`, audience: row.entity_id, recipient: row.acs_url,
-      nameId, nameIdFormat: format || undefined, attributes,
+      nameId, nameIdFormat: format || undefined, attributes, inResponseTo,
       sessionIndex: crypto.createHash('sha256').update(String(userId)).digest('hex').slice(0, 32),
     }, privateKeyPem, certBase64);
     await audit(req, 'novagate.saml.sso', row.entity_id);
@@ -928,9 +952,15 @@ export function registerNovaGateRoutes(app: Express, deps: NovaGateDeps): { ldap
       return res.json({ kind, url: '/', builtIn: true,
         note: 'Administered inside NovaCloud until its own app surface is registered as a stack service.' });
     }
-    const r = await q(
-      `SELECT kind, name, base_url, status, oidc_client_id FROM stack_services
-       WHERE kind = $1 ORDER BY created_at LIMIT 1`, [kind]);
+    const actorTenant = (req as any).novaUser?.tenantId;
+    const r = actorTenant && (req as any).novaUser?.role !== 'admin'
+      ? await q(
+        `SELECT kind, name, base_url, status, oidc_client_id FROM stack_services
+         WHERE kind = $1 AND tenant_id = $2 ORDER BY created_at LIMIT 1`,
+        [kind, actorTenant])
+      : await q(
+        `SELECT kind, name, base_url, status, oidc_client_id FROM stack_services
+         WHERE kind = $1 ORDER BY created_at LIMIT 1`, [kind]);
     const svc = r.rows[0];
     if (!svc || !svc.base_url) {
       return res.status(409).json({
@@ -989,6 +1019,7 @@ interface DirectoryEntry {
   dn: string;
   kind: 'base' | 'container' | 'user' | 'group' | 'device' | 'ou';
   id?: string;
+  tenantId?: string | null;
   attributes: Record<string, string[]>;
 }
 
@@ -1026,10 +1057,10 @@ export function startLdapServer(deps: LdapDeps): LdapServerHandle {
       })),
     ];
     const [users, groups, devices, ous, edges] = await Promise.all([
-      q(`SELECT id, email, display_name, role, upn, department, job_title, active FROM users`),
-      q(`SELECT id, name, type, description FROM directory_groups`),
-      q(`SELECT id, hostname, os, serial FROM devices`),
-      q(`SELECT id, name, path FROM organizational_units`),
+      q(`SELECT id, email, display_name, role, upn, department, job_title, active, tenant_id FROM users`),
+      q(`SELECT id, name, type, description, tenant_id FROM directory_groups`),
+      q(`SELECT id, hostname, os, serial, tenant_id FROM devices`),
+      q(`SELECT id, name, path, tenant_id FROM organizational_units`),
       q(`SELECT group_id, member_type, member_id FROM group_members`),
     ]);
     const groupName = new Map(groups.rows.map((g) => [g.id, g.name]));
@@ -1041,7 +1072,7 @@ export function startLdapServer(deps: LdapDeps): LdapServerHandle {
       const memberOf = edges.rows
         .filter((e) => e.member_type === 'user' && e.member_id === u.id)
         .map((e) => `cn=${escapeDnValue(groupName.get(e.group_id) || e.group_id)},ou=Groups,${base}`);
-      entries.push({ dn, kind: 'user', id: u.id, attributes: {
+      entries.push({ dn, kind: 'user', id: u.id, tenantId: u.tenant_id, attributes: {
         objectclass: ['top', 'person', 'organizationalPerson', 'user'],
         cn: [cn], mail: [u.email], userprincipalname: [u.upn || u.email],
         displayname: [u.display_name], samaccountname: [String(cn).split('@')[0]],
@@ -1057,7 +1088,7 @@ export function startLdapServer(deps: LdapDeps): LdapServerHandle {
       const members = edges.rows
         .filter((e) => e.group_id === g.id && e.member_type === 'user' && userDn.has(e.member_id))
         .map((e) => userDn.get(e.member_id) as string);
-      entries.push({ dn, kind: 'group', id: g.id, attributes: {
+      entries.push({ dn, kind: 'group', id: g.id, tenantId: g.tenant_id, attributes: {
         objectclass: ['top', 'group'], cn: [g.name],
         ...(g.description ? { description: [g.description] } : {}),
         ...(members.length ? { member: members } : {}),
@@ -1066,7 +1097,7 @@ export function startLdapServer(deps: LdapDeps): LdapServerHandle {
     }
     for (const d of devices.rows) {
       const dn = `cn=${escapeDnValue(d.hostname)},ou=Computers,${base}`;
-      entries.push({ dn, kind: 'device', id: d.id, attributes: {
+      entries.push({ dn, kind: 'device', id: d.id, tenantId: d.tenant_id, attributes: {
         objectclass: ['top', 'computer'], cn: [d.hostname],
         ...(d.os ? { operatingsystem: [d.os] } : {}),
         ...(d.serial ? { serialnumber: [d.serial] } : {}),
@@ -1075,7 +1106,7 @@ export function startLdapServer(deps: LdapDeps): LdapServerHandle {
     }
     for (const ou of ous.rows) {
       const dn = `ou=${escapeDnValue(ou.name)},${base}`;
-      entries.push({ dn, kind: 'ou', id: ou.id, attributes: {
+      entries.push({ dn, kind: 'ou', id: ou.id, tenantId: ou.tenant_id, attributes: {
         objectclass: ['top', 'organizationalUnit'], ou: [ou.name],
         entryuuid: [ou.id], distinguishedname: [dn],
       } });
@@ -1085,7 +1116,7 @@ export function startLdapServer(deps: LdapDeps): LdapServerHandle {
 
   const server = net.createServer((socket) => {
     let buffer = Buffer.alloc(0);
-    let boundUser: { id: string; email: string; role: string } | null = null;
+    let boundUser: { id: string; email: string; role: string; tenantId: string | null } | null = null;
 
     const send = (buf: Buffer) => { try { socket.write(buf); } catch { /* closed */ } };
 
@@ -1106,15 +1137,42 @@ export function startLdapServer(deps: LdapDeps): LdapServerHandle {
             return send(ldapResult(messageId, 0x61, 48, '', 'Only simple bind is supported (SASL/Kerberos bind not built)'));
           }
           const password = berStringValue(auth);
+          // An empty password is never a successful simple bind (it would
+          // otherwise be an unauthenticated bind wearing a DN).
+          if (!password) return send(ldapResult(messageId, 0x61, 49, '', 'Invalid credentials'));
           const rdns = parseDn(dn);
           const identity = rdns.find((r) => ['cn', 'mail', 'uid', 'userprincipalname'].includes(r.type))?.value || dn;
           const r = await q(
-            `SELECT id, email, password_hash, role FROM users
+            `SELECT id, email, password_hash, role, tenant_id, locked_until FROM users
              WHERE (lower(email) = lower($1) OR lower(upn) = lower($1)) AND active = TRUE`, [identity]);
           const user = r.rows[0];
-          const ok = user ? await bcrypt.compare(password, user.password_hash) : false;
-          if (!ok) return send(ldapResult(messageId, 0x61, 49, '', 'Invalid credentials'));
-          boundUser = { id: user.id, email: user.email, role: user.role };
+          if (user?.locked_until && new Date(user.locked_until) > new Date()) {
+            return send(ldapResult(messageId, 0x61, 49, '', 'Invalid credentials'));
+          }
+          // Dummy compare for unknown identities: same timing, same result.
+          const ok = await bcrypt.compare(password,
+            user?.password_hash || LDAP_DUMMY_HASH);
+          if (!user || !ok) {
+            if (user) {
+              // Same persisted lockout as web login (5 failures / 15 min),
+              // so LDAP cannot be used to bypass the login brake.
+              await q(
+                `UPDATE users SET failed_logins = failed_logins + 1,
+                   locked_until = CASE WHEN failed_logins + 1 >= 5
+                     THEN NOW() + INTERVAL '15 minutes' ELSE locked_until END
+                 WHERE id = $1`, [user.id]).catch(() => undefined);
+              await q(
+                `UPDATE users SET failed_logins = 0 WHERE id = $1 AND locked_until > NOW()`,
+                [user.id]).catch(() => undefined);
+            }
+            return send(ldapResult(messageId, 0x61, 49, '', 'Invalid credentials'));
+          }
+          await q('UPDATE users SET failed_logins = 0, locked_until = NULL WHERE id = $1',
+            [user.id]).catch(() => undefined);
+          boundUser = {
+            id: user.id, email: user.email, role: user.role,
+            tenantId: user.tenant_id ? String(user.tenant_id) : null,
+          };
           return send(ldapResult(messageId, 0x61, 0));
         }
         // UnbindRequest [APPLICATION 2]
@@ -1145,6 +1203,12 @@ export function startLdapServer(deps: LdapDeps): LdapServerHandle {
           const entries = await loadEntries();
           const baseLower = searchBase.toLowerCase();
           for (const entry of entries) {
+            // Tenant-bound non-admin binds see only their tenant's entries
+            // (plus the base/containers); admins and legacy no-tenant
+            // installs keep the full directory view.
+            if (boundUser.tenantId && boundUser.role !== 'admin'
+                && entry.tenantId !== undefined
+                && String(entry.tenantId || '') !== boundUser.tenantId) continue;
             const dnLower = entry.dn.toLowerCase();
             const inScope = scope === 0 ? dnLower === baseLower
               : scope === 1 ? dnLower.endsWith(`,${baseLower}`) && dnLower.split(',').length === baseLower.split(',').length + 1
@@ -1295,15 +1359,19 @@ export function startLdapServer(deps: LdapDeps): LdapServerHandle {
         // Abandon / extended / compare: not supported, say so in protocol.
         return send(ldapResult(messageId, 0x61, 2, '', `Unsupported LDAP operation tag 0x${op.tag.toString(16)}`));
       } catch (error) {
-        send(ldapResult(messageId, 0x61, 1, '', error instanceof Error ? error.message : 'LDAP operation failed'));
+        console.error('LDAP operation failed', error); send(ldapResult(messageId, 0x61, 1, '', 'LDAP operation failed'));
       }
     }
 
     // Serialize per connection: a search pipelined after a bind must see
     // the bound identity, and responses stay in request order.
     let queue: Promise<void> = Promise.resolve();
+    socket.setTimeout(120_000, () => socket.destroy());
     socket.on('data', (chunk) => {
       buffer = Buffer.concat([buffer, chunk]);
+      // Bound the reassembly buffer: a peer that never completes a message
+      // cannot grow server memory without limit.
+      if (buffer.length > 1024 * 1024) { socket.destroy(); return; }
       for (;;) {
         let parsed: { node: BerNode; next: number } | null = null;
         try { parsed = berParse(buffer); } catch { socket.destroy(); return; }

@@ -280,3 +280,22 @@
   .hz-panel-attention, .hz-panel-health, .hz-panel-infra { grid-column: auto; }
   .hz-tile { min-height: 108px; padding: 20px; }
 }
+
+/* Login-10 additions, same materials: show-password, external sign-in,
+   security actions. Layout/design otherwise unchanged. */
+.hz-password-row { position: relative; display: block; }
+.hz-password-row input { width: 100%; box-sizing: border-box; padding-right: 46px; }
+.hz-eye {
+  position: absolute; right: 10px; top: 50%; transform: translateY(-50%);
+  border: 0; background: none; cursor: pointer; color: var(--hz-secondary-label);
+  display: inline-flex; padding: 6px;
+}
+.hz-external {
+  display: block; text-align: center; padding: 13px 22px; border-radius: 999px;
+  border: 1px solid var(--hz-separator); background: var(--hz-card);
+  color: var(--hz-label); text-decoration: none; font-weight: 600;
+}
+.hz-login .hz-link { align-self: center; }
+.hz-primary:disabled { opacity: 0.6; cursor: wait; }
+.hz-security-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
+.hz-panel .hz-field { margin-top: 12px; }
