@@ -18,6 +18,11 @@ import { registerHybridRoutes } from './server/hybridRoutes';
 import { registerNovaGateRoutes } from './server/novagateRoutes';
 import { registerNovaMailRoutes } from './server/novamail';
 import {
+  RESET_TOKEN_TTL_MINUTES, VERIFY_TOKEN_TTL_HOURS, authMailState, authTokenHash,
+  decryptTotpSecret, encryptTotpSecret, externalOidcConfig, newAuthToken,
+  newTotpSecret, passwordPolicyErrors, safeReturnTo, totpEnrollmentUri, verifyTotp,
+} from './server/authCore';
+import {
   cachedClusterSummary, cachedSessionUser, invalidateClusterCache,
   invalidateSessionUser, loginRateLimit, novaEngineStats, peekClusterSummary,
   writeRateLimit, type SessionUser,
@@ -38,6 +43,10 @@ declare module 'express-session' {
   interface SessionData {
     userId: string;
     shellCwd?: string;
+    authAt?: number;
+    pendingTotpUserId?: string;
+    pendingTotpAt?: number;
+    externalOidc?: { state: string; nonce: string; verifier: string; returnTo: string | null };
   }
 }
 
@@ -46,6 +55,22 @@ const pool = new Pool({ connectionString: process.env.DATABASE_URL });
 const PgStore = connectPgSimple(session);
 const app = express();
 const port = Number(process.env.PORT || 3000);
+
+// Express 4 does not forward async handler rejections to error middleware:
+// a database hiccup in a route would hang the request (or crash the
+// process on unhandled rejection) instead of answering. Wrap every route
+// handler so failures reach the generic error handler below.
+for (const method of ['get', 'post', 'patch', 'put', 'delete'] as const) {
+  const original = (app as any)[method].bind(app);
+  (app as any)[method] = (pathArg: unknown, ...handlers: unknown[]) => original(
+    pathArg,
+    ...handlers.map((handler) => (typeof handler === 'function' && handler.length < 4
+      ? (req: Request, res: Response, next: NextFunction) => {
+        Promise.resolve((handler as any)(req, res, next)).catch(next);
+      }
+      : handler)),
+  );
+}
 
 const novaAgentUrl = String(process.env.NOVA_AGENT_URL || 'http://127.0.0.1:9443');
 let novaSyncInFlight: Promise<void> | null = null;
@@ -312,6 +337,9 @@ app.use(session({
   secret: process.env.SESSION_SECRET,
   resave: false,
   saveUninitialized: false,
+  // Idle timeout: the 8h cookie rolls forward only while the session is
+  // actually used; an untouched session expires instead of living forever.
+  rolling: true,
   cookie: {
     httpOnly: true,
     sameSite: 'lax',
@@ -333,49 +361,140 @@ app.get('/api/health', async (_req, res) => {
   }
 });
 
-// Account+IP lockout behind the Nova Engine login rate limiter:
-// 5 failures lock that account from that IP for 15 minutes.
-const loginFailures = new Map<string, { count: number; lockedUntil: number; updatedAt: number }>();
+// ---------------------------------------------------------------------------
+// Auth (login-10 + user-11 audit). Auth and session are separate: password /
+// TOTP / external OIDC prove who you are, then a fresh session id is issued.
+// OIDC tokens for suite apps are minted only by the federation endpoints,
+// never by login itself. Errors on these routes are generic where an
+// attacker could learn whether an account exists.
+// ---------------------------------------------------------------------------
 const DUMMY_PASSWORD_HASH = bcrypt.hashSync('novacloud-timing-equalizer', 12);
+const SESSION_TIMEOUT_MINUTES = 8 * 60;
+const requireAdminTotp = () => process.env.NOVA_REQUIRE_ADMIN_TOTP === 'true';
+
+async function auditAuth(req: Request, action: string, resource: string, status = 'SUCCESS') {
+  await pool.query(
+    `INSERT INTO activity_events (actor, action, resource, status, source_ip)
+     VALUES ($1, $2, $3, $4, $5)`,
+    [String(req.session.userId || 'anonymous'), action, resource, status, req.ip || null],
+  ).catch(() => undefined);
+}
+
+function publicUser(user: any) {
+  return {
+    id: user.id, email: user.email, displayName: user.display_name, role: user.role,
+    emailVerified: Boolean(user.email_verified_at),
+    mustChangePassword: Boolean(user.must_change_password),
+    totpEnabled: Boolean(user.totp_enabled),
+  };
+}
+
+async function establishSession(req: Request, user: any) {
+  // Regenerate the session id on privilege change (fixation protection).
+  await new Promise<void>((resolve) => req.session.regenerate(() => resolve()));
+  req.session.userId = String(user.id);
+  req.session.authAt = Date.now();
+  invalidateSessionUser(String(user.id));
+  await pool.query(
+    `UPDATE users SET last_login_at = NOW(), failed_logins = 0, locked_until = NULL
+     WHERE id = $1`, [user.id]).catch(() => undefined);
+}
+
+/** Verify + consume a TOTP code for a user row; replay-safe via last counter. */
+async function consumeTotp(user: any, code: unknown): Promise<boolean> {
+  const secret = decryptTotpSecret(String(user.totp_secret || ''), String(process.env.SESSION_SECRET));
+  if (!secret) return false;
+  const verdict = verifyTotp(secret, code, Date.now(),
+    user.totp_last_counter === null || user.totp_last_counter === undefined
+      ? null : Number(user.totp_last_counter));
+  if (!verdict.ok) return false;
+  // Atomic claim of this counter: a concurrent replay loses the race.
+  const claimed = await pool.query(
+    `UPDATE users SET totp_last_counter = $2 WHERE id = $1
+       AND (totp_last_counter IS NULL OR totp_last_counter < $2) RETURNING id`,
+    [user.id, verdict.counter]);
+  return claimed.rows.length > 0;
+}
+
+app.get('/api/auth/config', (_req, res) => {
+  const external = externalOidcConfig(process.env);
+  res.json({
+    passwordLogin: true,
+    // Configured-only: no external button exists unless the operator set
+    // the issuer + client credentials (Google is an issuer value).
+    externalOidc: external ? { configured: true, label: external.label } : { configured: false },
+    emailDelivery: authMailState(process.env),
+    totpAvailable: true,
+    adminTotpRequired: requireAdminTotp(),
+    sessionTimeoutMinutes: SESSION_TIMEOUT_MINUTES,
+    passwordMinLength: 12,
+  });
+});
 
 app.post('/api/auth/login', loginRateLimit, async (req, res) => {
-  const email = String(req.body?.email || '').trim().toLowerCase();
+  const email = String(req.body?.email || '').trim().toLowerCase().slice(0, 320);
   const password = String(req.body?.password || '');
-  const failKey = `${email}|${req.ip || 'unknown'}`;
-  const failure = loginFailures.get(failKey);
-  if (failure && failure.lockedUntil > Date.now()) {
-    res.setHeader('Retry-After', String(Math.ceil((failure.lockedUntil - Date.now()) / 1000)));
-    return res.status(429).json({ error: 'Too many failed login attempts; account temporarily locked' });
+  if (!email || !password || password.length > 256) {
+    return res.status(401).json({ error: 'Invalid email or password' });
   }
   const result = await pool.query(
-    'SELECT id, email, display_name, password_hash, role FROM users WHERE (email = $1 OR lower(upn) = $1) AND active = TRUE',
+    `SELECT id, email, display_name, password_hash, role, tenant_id,
+            must_change_password, totp_secret, totp_enabled, totp_last_counter,
+            email_verified_at, locked_until
+     FROM users WHERE (email = $1 OR lower(upn) = $1) AND active = TRUE`,
     [email],
   );
   const user = result.rows[0];
+  if (user?.locked_until && new Date(user.locked_until) > new Date()) {
+    res.setHeader('Retry-After',
+      String(Math.max(1, Math.ceil((new Date(user.locked_until).getTime() - Date.now()) / 1000))));
+    return res.status(429).json({ error: 'Too many failed login attempts; account temporarily locked' });
+  }
   // Compare against a dummy hash for unknown accounts: same timing, same error.
   const passwordOk = await bcrypt.compare(password, user?.password_hash || DUMMY_PASSWORD_HASH);
   if (!user || !passwordOk) {
-    if (loginFailures.size > 10000) {
-      const cutoff = Date.now() - 15 * 60 * 1000;
-      for (const [k, v] of loginFailures) if (v.updatedAt < cutoff && v.lockedUntil < Date.now()) loginFailures.delete(k);
+    if (user) {
+      // Persisted lockout (survives restart, shared by LDAP bind): 5
+      // failures lock the account for 15 minutes. Atomic increment so
+      // concurrent guesses cannot lose counts.
+      await pool.query(
+        `UPDATE users SET failed_logins = failed_logins + 1,
+           locked_until = CASE WHEN failed_logins + 1 >= 5
+             THEN NOW() + INTERVAL '15 minutes' ELSE locked_until END
+         WHERE id = $1`, [user.id]).catch(() => undefined);
+      await pool.query(
+        `UPDATE users SET failed_logins = 0 WHERE id = $1 AND locked_until > NOW()`,
+        [user.id]).catch(() => undefined);
     }
-    const entry = failure || { count: 0, lockedUntil: 0, updatedAt: 0 };
-    entry.count += 1;
-    entry.updatedAt = Date.now();
-    if (entry.count >= 5) { entry.lockedUntil = Date.now() + 15 * 60 * 1000; entry.count = 0; }
-    loginFailures.set(failKey, entry);
+    await auditAuth(req, 'auth.login', email, 'FAILED');
     return res.status(401).json({ error: 'Invalid email or password' });
   }
-  loginFailures.delete(failKey);
-  // Regenerate the session id on privilege change (fixation protection).
-  await new Promise<void>((resolve) => req.session.regenerate(() => resolve()));
-  req.session.userId = user.id;
-  invalidateSessionUser(String(user.id));
-  await pool.query('UPDATE users SET last_login_at = NOW() WHERE id = $1', [user.id]);
-  res.json({ user: { id: user.id, email: user.email, displayName: user.display_name, role: user.role } });
+  if (user.totp_enabled) {
+    const code = req.body?.totpCode;
+    if (!code) {
+      return res.status(401).json({ error: 'Two-factor code required', code: 'totp_required' });
+    }
+    if (!(await consumeTotp(user, code))) {
+      await auditAuth(req, 'auth.totp', email, 'FAILED');
+      return res.status(401).json({ error: 'Invalid two-factor code', code: 'totp_required' });
+    }
+  }
+  await establishSession(req, user);
+  await auditAuth(req, 'auth.login', user.email);
+  res.json({ user: publicUser(user), returnTo: safeReturnTo(req.body?.returnTo) });
 });
 
-app.post('/api/auth/logout', (req, res) => {
+app.post('/api/auth/logout', async (req, res) => {
+  const userId = req.session.userId;
+  if (userId) {
+    // Logging out also revokes suite-app refresh tokens for this user, so a
+    // signed-out browser cannot keep minting access tokens. Access tokens
+    // already issued expire on their own (15 minutes).
+    await pool.query(
+      `UPDATE oauth_refresh_tokens SET revoked_at = NOW()
+       WHERE user_id = $1 AND revoked_at IS NULL`, [userId]).catch(() => undefined);
+    await auditAuth(req, 'auth.logout', String(userId));
+  }
   req.session.destroy(() => {
     res.clearCookie('nova.sid');
     res.status(204).end();
@@ -385,46 +504,480 @@ app.post('/api/auth/logout', (req, res) => {
 app.get('/api/auth/me', async (req, res) => {
   if (!req.session.userId) return res.status(401).json({ error: 'Authentication required' });
   const result = await pool.query(
-    'SELECT id, email, display_name, role FROM users WHERE id = $1 AND active = TRUE',
+    `SELECT id, email, display_name, role, email_verified_at,
+            must_change_password, totp_enabled, password_changed_at
+     FROM users WHERE id = $1 AND active = TRUE`,
     [req.session.userId],
   );
-  if (!result.rows[0]) return res.status(401).json({ error: 'Authentication required' });
   const user = result.rows[0];
-  res.json({ user: { id: user.id, email: user.email, displayName: user.display_name, role: user.role } });
+  if (!user || sessionStale(req, user.password_changed_at)) {
+    return res.status(401).json({ error: 'Authentication required' });
+  }
+  res.json({ user: publicUser(user) });
 });
 
+/** A session minted before the last password change is no longer valid. */
+function sessionStale(req: Request, passwordChangedAt: unknown): boolean {
+  if (!passwordChangedAt) return false;
+  const changed = new Date(passwordChangedAt as string).getTime();
+  return !req.session.authAt || req.session.authAt < changed;
+}
+
+// ------------------------------------------------------- password recovery
+async function issueAuthToken(
+  req: Request, user: any, purpose: 'password_reset' | 'email_verify',
+): Promise<string> {
+  const { token, tokenHash } = newAuthToken();
+  // A fresh link invalidates earlier unused links for the same purpose.
+  await pool.query(
+    `UPDATE auth_tokens SET used_at = NOW()
+     WHERE user_id = $1 AND purpose = $2 AND used_at IS NULL`, [user.id, purpose]);
+  const ttl = purpose === 'password_reset'
+    ? `${RESET_TOKEN_TTL_MINUTES} minutes` : `${VERIFY_TOKEN_TTL_HOURS} hours`;
+  await pool.query(
+    `INSERT INTO auth_tokens (user_id, purpose, token_hash, expires_at, requested_ip)
+     VALUES ($1, $2, $3, NOW() + $4::interval, $5)`,
+    [user.id, purpose, tokenHash, ttl, req.ip || null]);
+  const base = String(process.env.NOVA_PUBLIC_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
+  const param = purpose === 'password_reset' ? 'resetToken' : 'verifyToken';
+  return `${base}/?${param}=${encodeURIComponent(token)}`;
+}
+
+async function deliverAuthLink(user: any, purpose: string, link: string): Promise<string> {
+  const state = authMailState(process.env);
+  if (state === 'not-configured') return state;
+  const from = String(process.env.NOVA_AUTH_MAIL_FROM).trim();
+  const subject = purpose === 'password_reset'
+    ? 'Reset your Nova Horizon password' : 'Verify your Nova Horizon email';
+  const expiry = purpose === 'password_reset'
+    ? `This link expires in ${RESET_TOKEN_TTL_MINUTES} minutes and can be used once.`
+    : `This link expires in ${VERIFY_TOKEN_TTL_HOURS} hours and can be used once.`;
+  const raw = [
+    `From: ${from}`, `To: ${user.email}`, `Subject: ${subject}`,
+    'Content-Type: text/plain; charset=utf-8', '',
+    `Hello ${user.display_name || ''},`, '',
+    purpose === 'password_reset'
+      ? 'Use this link to set a new password:' : 'Use this link to verify your email:',
+    link, '', expiry,
+    'If you did not ask for this, you can ignore this message.',
+  ].join('\r\n');
+  await pool.query(
+    `INSERT INTO mail_outbound_queue (envelope_from, recipient, raw) VALUES ($1, $2, $3)`,
+    [from, user.email, Buffer.from(raw)]);
+  return state; // 'configured' (relay on) or 'queued-relay-off' — never "sent" early
+}
+
+// Forgot password: the response is identical whether or not the account
+// exists, and whether or not mail delivery is configured.
+app.post('/api/auth/forgot-password', loginRateLimit, async (req, res) => {
+  const email = String(req.body?.email || '').trim().toLowerCase().slice(0, 320);
+  const generic = {
+    ok: true,
+    message: 'If an account exists for that email, a password reset link is on its way. '
+      + 'If email delivery is not set up on this server, ask an administrator for a reset link.',
+  };
+  if (!email) return res.json(generic);
+  const result = await pool.query(
+    `SELECT id, email, display_name FROM users
+     WHERE (email = $1 OR lower(upn) = $1) AND active = TRUE`, [email]);
+  const user = result.rows[0];
+  if (user) {
+    const link = await issueAuthToken(req, user, 'password_reset');
+    await deliverAuthLink(user, 'password_reset', link).catch(() => undefined);
+    await auditAuth(req, 'auth.password_reset.request', user.email);
+  }
+  res.json(generic);
+});
+
+app.post('/api/auth/reset-password', loginRateLimit, async (req, res) => {
+  const token = String(req.body?.token || '');
+  const newPassword = String(req.body?.newPassword || '');
+  const errors = passwordPolicyErrors(newPassword);
+  if (errors.length) return res.status(400).json({ error: errors.join('; ') });
+  if (!token) return res.status(400).json({ error: 'This reset link is invalid or has expired' });
+  // Atomic single-use consume: two concurrent submissions, one winner.
+  const consumed = await pool.query(
+    `UPDATE auth_tokens SET used_at = NOW()
+     WHERE token_hash = $1 AND purpose = 'password_reset'
+       AND used_at IS NULL AND expires_at > NOW()
+     RETURNING user_id`, [authTokenHash(token)]);
+  const userId = consumed.rows[0]?.user_id;
+  if (!userId) return res.status(400).json({ error: 'This reset link is invalid or has expired' });
+  const passwordHash = await bcrypt.hash(newPassword, 12);
+  await pool.query(
+    `UPDATE users SET password_hash = $2, password_changed_at = NOW(),
+       must_change_password = FALSE, failed_logins = 0, locked_until = NULL
+     WHERE id = $1 AND active = TRUE`, [userId, passwordHash]);
+  await pool.query(
+    `UPDATE oauth_refresh_tokens SET revoked_at = NOW()
+     WHERE user_id = $1 AND revoked_at IS NULL`, [userId]).catch(() => undefined);
+  invalidateSessionUser(String(userId));
+  await auditAuth(req, 'auth.password_reset.complete', String(userId));
+  res.json({ ok: true, message: 'Password updated. Sign in with your new password.' });
+});
+
+app.post('/api/auth/verify-email', loginRateLimit, async (req, res) => {
+  const token = String(req.body?.token || '');
+  if (!token) return res.status(400).json({ error: 'This verification link is invalid or has expired' });
+  const consumed = await pool.query(
+    `UPDATE auth_tokens SET used_at = NOW()
+     WHERE token_hash = $1 AND purpose = 'email_verify'
+       AND used_at IS NULL AND expires_at > NOW()
+     RETURNING user_id`, [authTokenHash(token)]);
+  const userId = consumed.rows[0]?.user_id;
+  if (!userId) return res.status(400).json({ error: 'This verification link is invalid or has expired' });
+  await pool.query(
+    'UPDATE users SET email_verified_at = COALESCE(email_verified_at, NOW()) WHERE id = $1',
+    [userId]);
+  invalidateSessionUser(String(userId));
+  await auditAuth(req, 'auth.email_verify', String(userId));
+  res.json({ ok: true, message: 'Email verified.' });
+});
+
+// ------------------------------------------------------------- session user
 async function loadSessionUser(req: Request): Promise<SessionUser | null> {
   if (!req.session.userId) return null;
   const userId = String(req.session.userId);
   return cachedSessionUser(userId, async () => {
     const result = await pool.query(
-      'SELECT id, email, role FROM users WHERE id = $1 AND active = TRUE',
+      `SELECT id, email, role, tenant_id, must_change_password, totp_enabled,
+              email_verified_at, password_changed_at
+       FROM users WHERE id = $1 AND active = TRUE`,
       [userId],
     );
     const row = result.rows[0];
-    return row ? { id: String(row.id), email: row.email, role: row.role } : null;
+    return row ? {
+      id: String(row.id), email: row.email, role: row.role,
+      tenantId: row.tenant_id ? String(row.tenant_id) : null,
+      mustChangePassword: Boolean(row.must_change_password),
+      totpEnabled: Boolean(row.totp_enabled),
+      emailVerified: Boolean(row.email_verified_at),
+      passwordChangedAt: row.password_changed_at
+        ? new Date(row.password_changed_at).toISOString() : null,
+    } : null;
   });
 }
+
+// Paths a restricted session may still use to fix itself.
+const SELF_SERVICE_PATHS = [
+  '/api/auth/me', '/api/auth/logout', '/api/auth/change-password',
+  '/api/auth/totp/enroll', '/api/auth/totp/confirm', '/api/auth/totp/disable',
+  '/api/auth/email-verification/request', '/api/terms/current',
+  '/api/terms/status', '/api/terms/accept',
+];
 
 async function requireAuth(req: Request, res: Response, next: NextFunction) {
   // Re-check the account on every request (15s NovaCache): a deactivated
   // or deleted user loses access promptly, not at session expiry.
   const user = await loadSessionUser(req).catch(() => null);
-  if (!user) return res.status(401).json({ error: 'Authentication required' });
+  if (!user || sessionStale(req, user.passwordChangedAt)) {
+    return res.status(401).json({ error: 'Authentication required' });
+  }
   req.novaUser = user;
+  const selfService = SELF_SERVICE_PATHS.includes(req.path);
+  if (user.mustChangePassword && !selfService) {
+    return res.status(403).json({
+      error: 'You must change your temporary password before continuing',
+      code: 'must_change_password',
+    });
+  }
+  if (requireAdminTotp() && user.role === 'admin' && !user.totpEnabled && !selfService) {
+    return res.status(403).json({
+      error: 'Administrators must set up two-factor authentication before continuing',
+      code: 'admin_totp_required',
+    });
+  }
   // Viewer role is read-only across the whole API.
-  if (user.role === 'viewer' && !['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+  if (user.role === 'viewer' && !['GET', 'HEAD', 'OPTIONS'].includes(req.method)
+      && !selfService) {
     return res.status(403).json({ error: 'Viewer access is read-only' });
   }
   next();
 }
 async function requireAdmin(req: Request, res: Response, next: NextFunction) {
   const user = req.novaUser || await loadSessionUser(req).catch(() => null);
-  if (!user) return res.status(401).json({ error: 'Authentication required' });
+  if (!user || sessionStale(req, user.passwordChangedAt)) {
+    return res.status(401).json({ error: 'Authentication required' });
+  }
   req.novaUser = user;
   if (user.role !== 'admin') return res.status(403).json({ error: 'Administrator access required' });
+  if (user.mustChangePassword && !SELF_SERVICE_PATHS.includes(req.path)) {
+    return res.status(403).json({
+      error: 'You must change your temporary password before continuing',
+      code: 'must_change_password',
+    });
+  }
   next();
 }
+
+// ------------------------------------------------- self-service credentials
+app.post('/api/auth/change-password', requireAuth, async (req, res) => {
+  const currentPassword = String(req.body?.currentPassword || '');
+  const newPassword = String(req.body?.newPassword || '');
+  const errors = passwordPolicyErrors(newPassword);
+  if (errors.length) return res.status(400).json({ error: errors.join('; ') });
+  const result = await pool.query(
+    'SELECT id, email, display_name, role, password_hash FROM users WHERE id = $1 AND active = TRUE',
+    [req.session.userId]);
+  const user = result.rows[0];
+  if (!user || !(await bcrypt.compare(currentPassword, user.password_hash))) {
+    return res.status(401).json({ error: 'Current password is incorrect' });
+  }
+  if (await bcrypt.compare(newPassword, user.password_hash)) {
+    return res.status(400).json({ error: 'New password must be different from the current password' });
+  }
+  const passwordHash = await bcrypt.hash(newPassword, 12);
+  await pool.query(
+    `UPDATE users SET password_hash = $2, password_changed_at = NOW(),
+       must_change_password = FALSE WHERE id = $1`, [user.id, passwordHash]);
+  // Keep this session, kill the user's other sessions and refresh tokens.
+  req.session.authAt = Date.now() + 1000;
+  await pool.query(
+    `UPDATE oauth_refresh_tokens SET revoked_at = NOW()
+     WHERE user_id = $1 AND revoked_at IS NULL`, [user.id]).catch(() => undefined);
+  invalidateSessionUser(String(user.id));
+  await auditAuth(req, 'auth.change_password', user.email);
+  res.json({ ok: true, message: 'Password updated.' });
+});
+
+app.post('/api/auth/email-verification/request', requireAuth, async (req, res) => {
+  const result = await pool.query(
+    'SELECT id, email, display_name, email_verified_at FROM users WHERE id = $1 AND active = TRUE',
+    [req.session.userId]);
+  const user = result.rows[0];
+  if (!user) return res.status(401).json({ error: 'Authentication required' });
+  if (user.email_verified_at) return res.json({ ok: true, emailVerified: true });
+  const link = await issueAuthToken(req, user, 'email_verify');
+  const delivery = await deliverAuthLink(user, 'email_verify', link).catch(() => 'not-configured');
+  await auditAuth(req, 'auth.email_verify.request', user.email);
+  res.json({
+    ok: true, emailVerified: false, delivery,
+    message: delivery === 'configured'
+      ? 'Verification link sent.'
+      : 'Email delivery is not configured on this server; ask an administrator for a verification link.',
+  });
+});
+
+// Admin-issued recovery/verification link: the honest fallback when mail
+// delivery is not configured on a self-hosted install. Shown once.
+app.post('/api/auth/admin/link/:userId', requireAdmin, async (req, res) => {
+  const purpose = req.body?.purpose === 'email_verify' ? 'email_verify' : 'password_reset';
+  const result = await pool.query(
+    'SELECT id, email, display_name FROM users WHERE id = $1 AND active = TRUE',
+    [req.params.userId]);
+  const user = result.rows[0];
+  if (!user) return res.status(404).json({ error: 'User not found' });
+  const link = await issueAuthToken(req, user, purpose);
+  await auditAuth(req, `auth.admin_link.${purpose}`, user.email);
+  res.json({
+    link, purpose,
+    expiresInMinutes: purpose === 'password_reset'
+      ? RESET_TOKEN_TTL_MINUTES : VERIFY_TOKEN_TTL_HOURS * 60,
+    note: 'Shown once. Send it to the user over a channel you trust.',
+  });
+});
+
+// --------------------------------------------------------------------- TOTP
+app.post('/api/auth/totp/enroll', requireAuth, async (req, res) => {
+  const result = await pool.query(
+    'SELECT id, email, password_hash, totp_enabled FROM users WHERE id = $1 AND active = TRUE',
+    [req.session.userId]);
+  const user = result.rows[0];
+  if (!user) return res.status(401).json({ error: 'Authentication required' });
+  if (user.totp_enabled) return res.status(409).json({ error: 'Two-factor authentication is already on' });
+  if (!(await bcrypt.compare(String(req.body?.password || ''), user.password_hash))) {
+    return res.status(401).json({ error: 'Password is incorrect' });
+  }
+  const secret = newTotpSecret();
+  await pool.query(
+    'UPDATE users SET totp_secret = $2, totp_last_counter = NULL WHERE id = $1',
+    [user.id, encryptTotpSecret(secret, String(process.env.SESSION_SECRET))]);
+  await auditAuth(req, 'auth.totp.enroll', user.email);
+  res.json({
+    secret, otpauthUri: totpEnrollmentUri(secret, user.email),
+    note: 'Add this to your authenticator app, then confirm with a code. It is not active until confirmed.',
+  });
+});
+
+app.post('/api/auth/totp/confirm', requireAuth, async (req, res) => {
+  const result = await pool.query(
+    `SELECT id, email, totp_secret, totp_enabled, totp_last_counter
+     FROM users WHERE id = $1 AND active = TRUE`, [req.session.userId]);
+  const user = result.rows[0];
+  if (!user || user.totp_enabled || !user.totp_secret) {
+    return res.status(400).json({ error: 'Start two-factor setup first' });
+  }
+  if (!(await consumeTotp(user, req.body?.code))) {
+    return res.status(401).json({ error: 'That code did not match. Check your authenticator app and try again.' });
+  }
+  await pool.query('UPDATE users SET totp_enabled = TRUE WHERE id = $1', [user.id]);
+  invalidateSessionUser(String(user.id));
+  await auditAuth(req, 'auth.totp.confirm', user.email);
+  res.json({ ok: true, totpEnabled: true });
+});
+
+app.post('/api/auth/totp/disable', requireAuth, async (req, res) => {
+  const result = await pool.query(
+    `SELECT id, email, role, password_hash, totp_secret, totp_enabled, totp_last_counter
+     FROM users WHERE id = $1 AND active = TRUE`, [req.session.userId]);
+  const user = result.rows[0];
+  if (!user || !user.totp_enabled) return res.status(400).json({ error: 'Two-factor authentication is not on' });
+  if (requireAdminTotp() && user.role === 'admin') {
+    return res.status(403).json({ error: 'Administrators must keep two-factor authentication on this server' });
+  }
+  if (!(await bcrypt.compare(String(req.body?.password || ''), user.password_hash))
+      || !(await consumeTotp(user, req.body?.code))) {
+    return res.status(401).json({ error: 'Password or two-factor code is incorrect' });
+  }
+  await pool.query(
+    `UPDATE users SET totp_enabled = FALSE, totp_secret = NULL, totp_last_counter = NULL
+     WHERE id = $1`, [user.id]);
+  invalidateSessionUser(String(user.id));
+  await auditAuth(req, 'auth.totp.disable', user.email);
+  res.json({ ok: true, totpEnabled: false });
+});
+
+// Completes an external-OIDC sign-in that still owes a TOTP code.
+app.post('/api/auth/totp/complete', loginRateLimit, async (req, res) => {
+  const pendingId = req.session.pendingTotpUserId;
+  const pendingAt = req.session.pendingTotpAt || 0;
+  if (!pendingId || Date.now() - pendingAt > 5 * 60 * 1000) {
+    return res.status(401).json({ error: 'Sign-in expired. Please sign in again.' });
+  }
+  const result = await pool.query(
+    `SELECT id, email, display_name, role, must_change_password, totp_secret,
+            totp_enabled, totp_last_counter, email_verified_at
+     FROM users WHERE id = $1 AND active = TRUE`, [pendingId]);
+  const user = result.rows[0];
+  if (!user || !(await consumeTotp(user, req.body?.code))) {
+    return res.status(401).json({ error: 'Invalid two-factor code', code: 'totp_required' });
+  }
+  await establishSession(req, user);
+  await auditAuth(req, 'auth.login.external_totp', user.email);
+  res.json({ user: publicUser(user) });
+});
+
+// ---------------------------------------------------------- external OIDC
+// Configured-only federation IN (Google etc.): authorization code + PKCE,
+// ID token verified against the provider JWKS, verified-email claim
+// required, and the email must already belong to a NovaCloud account —
+// no silent auto-provisioning.
+let externalDiscoveryCache: { issuer: string; doc: any; fetchedAt: number } | null = null;
+async function externalDiscovery(issuer: string): Promise<any> {
+  if (externalDiscoveryCache?.issuer === issuer
+      && Date.now() - externalDiscoveryCache.fetchedAt < 3600_000) {
+    return externalDiscoveryCache.doc;
+  }
+  const response = await fetch(`${issuer}/.well-known/openid-configuration`, {
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!response.ok) throw new Error('identity provider discovery failed');
+  const doc = await response.json();
+  if (doc.issuer !== issuer || !doc.authorization_endpoint || !doc.token_endpoint || !doc.jwks_uri) {
+    throw new Error('identity provider discovery document is not valid');
+  }
+  externalDiscoveryCache = { issuer, doc, fetchedAt: Date.now() };
+  return doc;
+}
+
+app.get('/api/auth/external/start', async (req, res) => {
+  const config = externalOidcConfig(process.env);
+  if (!config) return res.status(404).json({ error: 'External sign-in is not configured on this server' });
+  try {
+    const doc = await externalDiscovery(config.issuer);
+    const state = crypto.randomBytes(24).toString('base64url');
+    const nonce = crypto.randomBytes(24).toString('base64url');
+    const verifier = crypto.randomBytes(32).toString('base64url');
+    const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+    req.session.externalOidc = {
+      state, nonce, verifier, returnTo: safeReturnTo(req.query.returnTo),
+    };
+    const base = String(process.env.NOVA_PUBLIC_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
+    const url = new URL(doc.authorization_endpoint);
+    url.searchParams.set('client_id', config.clientId);
+    url.searchParams.set('response_type', 'code');
+    url.searchParams.set('scope', 'openid email profile');
+    url.searchParams.set('redirect_uri', `${base}/api/auth/external/callback`);
+    url.searchParams.set('state', state);
+    url.searchParams.set('nonce', nonce);
+    url.searchParams.set('code_challenge', challenge);
+    url.searchParams.set('code_challenge_method', 'S256');
+    res.redirect(302, url.toString());
+  } catch {
+    res.redirect(302, '/?authError=external_unavailable');
+  }
+});
+
+app.get('/api/auth/external/callback', async (req, res) => {
+  const config = externalOidcConfig(process.env);
+  const pending = req.session.externalOidc;
+  delete req.session.externalOidc;
+  const fail = (reason: string) => res.redirect(302, `/?authError=${reason}`);
+  if (!config || !pending || String(req.query.state || '') !== pending.state
+      || !req.query.code) {
+    return fail('external_failed');
+  }
+  try {
+    const doc = await externalDiscovery(config.issuer);
+    const base = String(process.env.NOVA_PUBLIC_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
+    const tokenResponse = await fetch(doc.token_endpoint, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        code: String(req.query.code),
+        redirect_uri: `${base}/api/auth/external/callback`,
+        client_id: config.clientId,
+        client_secret: config.clientSecret,
+        code_verifier: pending.verifier,
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!tokenResponse.ok) return fail('external_failed');
+    const tokens = await tokenResponse.json();
+    const idToken = String(tokens.id_token || '');
+    const [headerB64, bodyB64, signatureB64] = idToken.split('.');
+    if (!headerB64 || !bodyB64 || !signatureB64) return fail('external_failed');
+    const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8'));
+    const claims = JSON.parse(Buffer.from(bodyB64, 'base64url').toString('utf8'));
+    if (header.alg !== 'RS256') return fail('external_failed');
+    const jwks = await (await fetch(doc.jwks_uri, { signal: AbortSignal.timeout(8000) })).json();
+    const jwk = (jwks.keys || []).find((k: any) => k.kid === header.kid);
+    if (!jwk) return fail('external_failed');
+    const publicKey = crypto.createPublicKey({ key: jwk, format: 'jwk' } as any);
+    const verified = crypto.verify(
+      'RSA-SHA256', Buffer.from(`${headerB64}.${bodyB64}`), publicKey,
+      Buffer.from(signatureB64, 'base64url'));
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    if (!verified || claims.iss !== config.issuer || claims.aud !== config.clientId
+        || claims.nonce !== pending.nonce || Number(claims.exp || 0) < nowSeconds
+        || !claims.email || claims.email_verified !== true) {
+      return fail('external_failed');
+    }
+    const email = String(claims.email).trim().toLowerCase();
+    const result = await pool.query(
+      `SELECT id, email, display_name, role, must_change_password, totp_enabled,
+              email_verified_at
+       FROM users WHERE email = $1 AND active = TRUE`, [email]);
+    const user = result.rows[0];
+    if (!user) return fail('external_no_account');
+    if (!user.email_verified_at) {
+      await pool.query('UPDATE users SET email_verified_at = NOW() WHERE id = $1', [user.id]);
+      user.email_verified_at = new Date();
+    }
+    if (user.totp_enabled) {
+      await new Promise<void>((resolve) => req.session.regenerate(() => resolve()));
+      req.session.pendingTotpUserId = String(user.id);
+      req.session.pendingTotpAt = Date.now();
+      return res.redirect(302, '/?totp=1');
+    }
+    await establishSession(req, user);
+    await auditAuth(req, 'auth.login.external', user.email);
+    res.redirect(302, pending.returnTo || '/');
+  } catch {
+    fail('external_failed');
+  }
+});
 
 // Nova Identity + hybrid management (directory, policy/RSoP, OIDC federation,
 // SCCM/WSUS/MDT control planes, hybrid sync, NovaMail/Sites administration,
@@ -1604,15 +2157,23 @@ app.get('/api/dashboard', requireAuth, async (_req, res) => {
   });
 });
 
-app.get('/api/activity', requireAuth, async (_req, res) => {
-  const result = await pool.query(
-    `SELECT id, actor, action, resource, status, source_ip AS ip, created_at AS timestamp
-       FROM activity_events ORDER BY created_at DESC LIMIT 250`
-  );
+app.get('/api/activity', requireAuth, async (req, res) => {
+  const isAdmin = req.novaUser?.role === 'admin';
+  const result = isAdmin
+    ? await pool.query(
+      `SELECT id, actor, action, resource, status, source_ip AS ip, created_at AS timestamp
+         FROM activity_events ORDER BY created_at DESC LIMIT 250`)
+    : await pool.query(
+      `SELECT id, actor, action, resource, status, source_ip AS ip, created_at AS timestamp
+         FROM activity_events WHERE actor = $1 ORDER BY created_at DESC LIMIT 250`,
+      [String(req.session.userId)]);
   res.json(result.rows);
 });
 
-app.get('/api/iam/users', requireAuth, async (_req, res) => {
+app.get('/api/iam/users', requireAuth, async (req, res) => {
+  if (req.novaUser?.role === 'viewer') {
+    return res.status(403).json({ error: 'Viewer access cannot list user accounts' });
+  }
   const result = await pool.query(
     `SELECT id, email, display_name AS "displayName", role, active,
             created_at AS "createdAt", last_login_at AS "lastLoginAt"
@@ -1633,8 +2194,8 @@ app.post('/api/iam/users', requireAdmin, async (req, res) => {
   const passwordHash = await bcrypt.hash(tempPassword, 12);
   try {
     const result = await pool.query(
-      `INSERT INTO users (email, display_name, password_hash, role, active)
-       VALUES ($1, $2, $3, $4, TRUE)
+      `INSERT INTO users (email, display_name, password_hash, role, active, must_change_password)
+       VALUES ($1, $2, $3, $4, TRUE, TRUE)
        RETURNING id, email, display_name AS "displayName", role, active,
                  created_at AS "createdAt", last_login_at AS "lastLoginAt"`,
       [email, displayName, passwordHash, role],
@@ -1647,7 +2208,7 @@ app.post('/api/iam/users', requireAdmin, async (req, res) => {
     res.status(201).json({ ...result.rows[0], temporaryPassword: tempPassword });
   } catch (error: any) {
     if (error?.code === '23505') return res.status(409).json({ error: 'A user with that email already exists' });
-    res.status(500).json({ error: error instanceof Error ? error.message : 'Unable to create user' });
+    console.error('IAM user create failed', error); res.status(500).json({ error: 'Unable to create user' });
   }
 });
 
@@ -1657,6 +2218,18 @@ app.patch('/api/iam/users/:id', requireAdmin, async (req, res) => {
   if (role && !['admin', 'operator', 'viewer'].includes(role)) return res.status(400).json({ error: 'Invalid role' });
   const current = await pool.query('SELECT id, role, active FROM users WHERE id = $1', [req.params.id]);
   if (!current.rows[0]) return res.status(404).json({ error: 'User not found' });
+  const nextRole = role || current.rows[0].role;
+  const nextActive = active ?? current.rows[0].active;
+  if (String(req.params.id) === String(req.session.userId) && (!nextActive || nextRole !== 'admin')) {
+    return res.status(400).json({ error: 'You cannot deactivate or demote your own administrator account' });
+  }
+  if (current.rows[0].role === 'admin' && current.rows[0].active && (!nextActive || nextRole !== 'admin')) {
+    const admins = await pool.query(
+      `SELECT COUNT(*)::int AS n FROM users WHERE role = 'admin' AND active = TRUE`);
+    if (admins.rows[0].n <= 1) {
+      return res.status(400).json({ error: 'This is the last active administrator; promote another admin first' });
+    }
+  }
   const result = await pool.query(
     `UPDATE users SET role = $2, active = $3 WHERE id = $1
      RETURNING id, email, display_name AS "displayName", role, active,
@@ -1714,6 +2287,15 @@ app.post('/api/ai/query', requireAuth, async (req, res) => {
   } catch (error) {
     console.error('Gemini request failed', error);
     res.status(502).json({ error: 'Nova AI request failed' });
+  }
+});
+
+// Generic last-resort error shape: readable sentence, no internals leaked,
+// real error in server logs. Registered after all API routes.
+app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  console.error('request failed', error);
+  if (!res.headersSent) {
+    res.status(500).json({ error: 'Something went wrong. Please try again.' });
   }
 });
 

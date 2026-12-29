@@ -11,7 +11,7 @@
 // native functionality added on top in their shells.
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  Bell, ChevronDown, Eye, FileText, FolderOpen, HardDrive, Headphones,
+  Bell, ChevronDown, Eye, EyeOff, FileText, FolderOpen, HardDrive, Headphones,
   Home, Mail, MonitorSmartphone, Network, Search, Server, Settings,
   ShieldCheck, Users, LayoutGrid,
 } from 'lucide-react';
@@ -55,9 +55,25 @@ export default function HorizonApp() {
   const [search, setSearch] = useState('');
   const [notice, setNotice] = useState<string | null>(null);
   const [activity, setActivity] = useState<Array<Record<string, string>>>([]);
+  const [activityLoading, setActivityLoading] = useState(false);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
+  const [loginMode, setLoginMode] = useState<'login' | 'forgot' | 'reset' | 'verify' | 'totp'>(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('resetToken')) return 'reset';
+    if (params.get('verifyToken')) return 'verify';
+    if (params.get('totp')) return 'totp';
+    return 'login';
+  });
+  const [newPassword, setNewPassword] = useState('');
+  const [totpCode, setTotpCode] = useState('');
+  const [needsTotp, setNeedsTotp] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [authConfig, setAuthConfig] = useState<any>(null);
+  const [security, setSecurity] = useState<any>(null);
+  const [enrollSecret, setEnrollSecret] = useState('');
   const [about, setAbout] = useState<Record<string, string> | null>(null);
   const [terms, setTerms] = useState<{ version: string; body: string } | null>(null);
   const [novagate, setNovagate] = useState<Record<string, any> | null>(null);
@@ -71,15 +87,21 @@ export default function HorizonApp() {
   }, []);
 
   useEffect(() => { void loadHome(); }, [loadHome]);
+  useEffect(() => {
+    fetch('/api/auth/config').then(async (r) => {
+      if (r.ok) setAuthConfig(await r.json());
+    }).catch(() => undefined);
+  }, []);
 
   useEffect(() => {
     if (tab === 'activity' && authState === 'ready') {
+      setActivityLoading(true);
       fetch('/api/activity').then(async (r) => {
         if (r.ok) {
           const data = await r.json();
           setActivity(Array.isArray(data) ? data : data.activities || data.events || []);
         }
-      }).catch(() => undefined);
+      }).catch(() => undefined).finally(() => setActivityLoading(false));
     }
     if (tab === 'health' && authState === 'ready' && !novagate) {
       fetch('/api/novagate/status').then(async (r) => {
@@ -92,6 +114,9 @@ export default function HorizonApp() {
     if (view === 'settings' && authState === 'ready') {
       fetch('/api/horizon/about').then(async (r) => { if (r.ok) setAbout(await r.json()); }).catch(() => undefined);
       fetch('/api/terms/current').then(async (r) => { if (r.ok) setTerms(await r.json()); }).catch(() => undefined);
+      fetch('/api/auth/me').then(async (r) => {
+        if (r.ok) setSecurity((await r.json()).user);
+      }).catch(() => undefined);
     }
   }, [view, authState]);
 
@@ -107,19 +132,104 @@ export default function HorizonApp() {
     else setNotice(data.note || `${tile.name} is administered inside NovaCloud.`);
   };
 
+  const authPost = async (path: string, body: unknown) => {
+    const res = await fetch(path, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const err = new Error(data.error || 'Something went wrong. Please try again.') as Error & { code?: string };
+      err.code = data.code;
+      throw err;
+    }
+    return data;
+  };
+
   const login = async (event: React.FormEvent) => {
     event.preventDefault();
     setLoginError(null);
-    const res = await fetch('/api/auth/login', {
-      method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ email, password }),
-    });
-    if (!res.ok) {
-      const data = await res.json().catch(() => ({}));
-      setLoginError(data.error || 'Sign-in failed');
-      return;
+    setSubmitting(true);
+    try {
+      const params = new URLSearchParams(window.location.search);
+      if (loginMode === 'forgot') {
+        const data = await authPost('/api/auth/forgot-password', { email });
+        setNotice(data.message);
+        setLoginMode('login');
+        return;
+      }
+      if (loginMode === 'reset') {
+        const data = await authPost('/api/auth/reset-password', {
+          token: params.get('resetToken'), newPassword,
+        });
+        setNotice(data.message);
+        window.history.replaceState(null, '', '/horizon');
+        setLoginMode('login');
+        return;
+      }
+      if (loginMode === 'verify') {
+        const data = await authPost('/api/auth/verify-email', { token: params.get('verifyToken') });
+        setNotice(data.message);
+        window.history.replaceState(null, '', '/horizon');
+        setLoginMode('login');
+        return;
+      }
+      if (loginMode === 'totp') {
+        await authPost('/api/auth/totp/complete', { code: totpCode });
+        await loadHome();
+        return;
+      }
+      const data = await authPost('/api/auth/login', {
+        email, password, totpCode: needsTotp ? totpCode : undefined,
+      });
+      if (data.user?.mustChangePassword
+          || (authConfig?.adminTotpRequired && data.user?.role === 'admin' && !data.user?.totpEnabled)) {
+        // The console sign-in finishes securing the account, then returns.
+        window.location.assign(`/?returnTo=${encodeURIComponent('/horizon')}`);
+        return;
+      }
+      await loadHome();
+    } catch (err: any) {
+      if (err?.code === 'totp_required' && loginMode === 'login') {
+        setNeedsTotp(true);
+        setLoginError('Enter the code from your authenticator app.');
+      } else {
+        setLoginError(err instanceof Error ? err.message : 'Sign-in failed');
+      }
+    } finally {
+      setSubmitting(false);
     }
-    await loadHome();
+  };
+
+  const securityAction = async (action: string) => {
+    setNotice(null);
+    try {
+      if (action === 'verify-request') {
+        const data = await authPost('/api/auth/email-verification/request', {});
+        setNotice(data.message || 'Verification requested.');
+      } else if (action === 'totp-enroll') {
+        const data = await authPost('/api/auth/totp/enroll', { password });
+        setEnrollSecret(data.secret);
+        setNotice('Add this secret to your authenticator app, then confirm with a code.');
+      } else if (action === 'totp-confirm') {
+        await authPost('/api/auth/totp/confirm', { code: totpCode });
+        setEnrollSecret('');
+        setNotice('Two-factor authentication is on.');
+        const me = await fetch('/api/auth/me').then((r) => r.json()).catch(() => ({}));
+        setSecurity(me.user || security);
+      } else if (action === 'totp-disable') {
+        await authPost('/api/auth/totp/disable', { password, code: totpCode });
+        setNotice('Two-factor authentication is off.');
+        const me = await fetch('/api/auth/me').then((r) => r.json()).catch(() => ({}));
+        setSecurity(me.user || security);
+      } else if (action === 'change-password') {
+        await authPost('/api/auth/change-password', { currentPassword: password, newPassword });
+        setNewPassword('');
+        setNotice('Password updated.');
+      }
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'That did not work. Please try again.');
+    }
   };
 
   const acceptTerms = async () => {
@@ -142,6 +252,22 @@ export default function HorizonApp() {
   }
 
   if (authState === 'anonymous' || !home) {
+    const passwordInput = (label: string, value: string,
+      onChange: (v: string) => void, autoComplete: string) => (
+      <label className="hz-field">
+        <span>{label}</span>
+        <span className="hz-password-row">
+          <input type={showPassword ? 'text' : 'password'} value={value}
+            onChange={(e) => onChange(e.target.value)}
+            autoComplete={autoComplete} required />
+          <button type="button" className="hz-eye"
+            aria-label={showPassword ? 'Hide password' : 'Show password'}
+            onClick={() => setShowPassword((v) => !v)}>
+            {showPassword ? <EyeOff size={18} /> : <Eye size={18} />}
+          </button>
+        </span>
+      </label>
+    );
     return (
       <div className="hz-shell hz-center">
         <form className="hz-login" onSubmit={login}>
@@ -150,18 +276,50 @@ export default function HorizonApp() {
             <span className="hz-wordmark">Nova <span className="hz-wordmark-accent">Horizon</span></span>
           </div>
           <p className="hz-tagline">Endless solutions. Endless support.</p>
-          <label className="hz-field">
-            <span>Email or username</span>
-            <input value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="username" required />
-          </label>
-          <label className="hz-field">
-            <span>Password</span>
-            <input type="password" value={password} onChange={(e) => setPassword(e.target.value)}
-              autoComplete="current-password" required />
-          </label>
+          {(loginMode === 'login' || loginMode === 'forgot') && (
+            <label className="hz-field">
+              <span>Email or username</span>
+              <input value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="username" required />
+            </label>
+          )}
+          {loginMode === 'login' && passwordInput('Password', password, setPassword, 'current-password')}
+          {loginMode === 'reset' && passwordInput('New password', newPassword, setNewPassword, 'new-password')}
+          {((loginMode === 'login' && needsTotp) || loginMode === 'totp') && (
+            <label className="hz-field">
+              <span>Two-factor code</span>
+              <input value={totpCode} onChange={(e) => setTotpCode(e.target.value)}
+                inputMode="numeric" autoComplete="one-time-code" required />
+            </label>
+          )}
+          {loginMode === 'verify' && (
+            <p className="hz-muted">Confirm this email address belongs to your account.</p>
+          )}
           {loginError && <p className="hz-error" role="alert">{loginError}</p>}
-          {notice && <p className="hz-muted">{notice}</p>}
-          <button type="submit" className="hz-primary">Sign in</button>
+          {notice && <p className="hz-muted" role="status">{notice}</p>}
+          <button type="submit" className="hz-primary" disabled={submitting}>
+            {submitting ? 'Working…'
+              : loginMode === 'forgot' ? 'Send reset link'
+              : loginMode === 'reset' ? 'Set new password'
+              : loginMode === 'verify' ? 'Verify email'
+              : loginMode === 'totp' ? 'Verify code' : 'Sign in'}
+          </button>
+          {loginMode === 'login' && authConfig?.externalOidc?.configured && (
+            <a className="hz-external" href="/api/auth/external/start?returnTo=%2Fhorizon">
+              Continue with {authConfig.externalOidc.label || 'single sign-on'}
+            </a>
+          )}
+          {loginMode === 'login' && (
+            <button type="button" className="hz-link"
+              onClick={() => { setLoginMode('forgot'); setLoginError(null); }}>
+              Forgot password?
+            </button>
+          )}
+          {loginMode !== 'login' && (
+            <button type="button" className="hz-link"
+              onClick={() => { setLoginMode('login'); setLoginError(null); }}>
+              Back to sign in
+            </button>
+          )}
           <p className="hz-muted hz-small">One account for every Nova app, protected by Eye of Horus.</p>
         </form>
       </div>
@@ -229,6 +387,73 @@ export default function HorizonApp() {
                   <p><strong>{about.product}</strong> · Version {about.version}</p>
                   <p className="hz-muted">{about.tagline}</p>
                   <p className="hz-muted">{about.note}</p>
+                </>
+              ) : <p className="hz-muted">Loading…</p>}
+            </div>
+            <div className="hz-panel">
+              <h2><ShieldCheck size={17} /> Account security</h2>
+              {security ? (
+                <>
+                  <div className="hz-health-row">
+                    <span>Email</span>
+                    <span className="hz-muted">
+                      {security.email} · {security.emailVerified ? 'verified' : 'not verified'}
+                    </span>
+                  </div>
+                  {!security.emailVerified && (
+                    <button className="hz-primary hz-primary-inline"
+                      onClick={() => void securityAction('verify-request')}>
+                      Send verification link
+                    </button>
+                  )}
+                  <div className="hz-health-row">
+                    <span>Two-factor authentication</span>
+                    <span className="hz-muted">{security.totpEnabled ? 'On' : 'Off'}</span>
+                  </div>
+                  <label className="hz-field">
+                    <span>Current password</span>
+                    <input type="password" value={password} autoComplete="current-password"
+                      onChange={(e) => setPassword(e.target.value)} />
+                  </label>
+                  <label className="hz-field">
+                    <span>New password (to change it)</span>
+                    <input type="password" value={newPassword} autoComplete="new-password"
+                      onChange={(e) => setNewPassword(e.target.value)} />
+                  </label>
+                  {(security.totpEnabled || enrollSecret) && (
+                    <label className="hz-field">
+                      <span>Two-factor code</span>
+                      <input value={totpCode} inputMode="numeric" autoComplete="one-time-code"
+                        onChange={(e) => setTotpCode(e.target.value)} />
+                    </label>
+                  )}
+                  {enrollSecret && (
+                    <p className="hz-muted">Authenticator secret: <strong>{enrollSecret}</strong></p>
+                  )}
+                  <div className="hz-security-actions">
+                    <button className="hz-primary hz-primary-inline"
+                      onClick={() => void securityAction('change-password')}>
+                      Change password
+                    </button>
+                    {!security.totpEnabled && !enrollSecret && (
+                      <button className="hz-primary hz-primary-inline"
+                        onClick={() => void securityAction('totp-enroll')}>
+                        Set up two-factor
+                      </button>
+                    )}
+                    {enrollSecret && (
+                      <button className="hz-primary hz-primary-inline"
+                        onClick={() => void securityAction('totp-confirm')}>
+                        Confirm two-factor
+                      </button>
+                    )}
+                    {security.totpEnabled && (
+                      <button className="hz-primary hz-primary-inline"
+                        onClick={() => void securityAction('totp-disable')}>
+                        Turn off two-factor
+                      </button>
+                    )}
+                  </div>
                 </>
               ) : <p className="hz-muted">Loading…</p>}
             </div>
@@ -325,7 +550,9 @@ export default function HorizonApp() {
             {tab === 'activity' && (
               <section className="hz-panel hz-wide">
                 <h2>Recent activity</h2>
-                {activity.length === 0
+                {activityLoading
+                  ? <p className="hz-muted">Loading activity…</p>
+                  : activity.length === 0
                   ? <p className="hz-muted">No activity recorded yet.</p>
                   : activity.slice(0, 25).map((event, i) => (
                     <div key={i} className="hz-health-row">

@@ -15,7 +15,7 @@ import crypto from 'node:crypto';
 import express from 'express';
 import type { Express, NextFunction, Request, Response } from 'express';
 import {
-  POLICY_CATALOG, TERMS_BODY, TERMS_VERSION, assertTenantAccess,
+  POLICY_CATALOG, TERMS_BODY, TERMS_VERSION,
   detectSyncConflicts, deviceMatchesCollection, evaluateCompliance,
   expandGroupMembers, generateRsaKeyPair, groupsForPrincipal,
   jwkFromPublicKey, mapClaims, matchProvisioningRegistration, pkceVerify,
@@ -28,6 +28,7 @@ import {
   verifyJwtRs256, wouldCreateGroupCycle,
   type GroupMemberEdge, type PolicyLinkInput,
 } from './hybridCore';
+import { canAccessTenant, publicErrorMessage, tenantScope } from './authCore';
 
 type Handler = (req: Request, res: Response, next: NextFunction) => Promise<unknown> | unknown;
 
@@ -41,7 +42,14 @@ const wrap = (fn: (req: Request, res: Response) => Promise<unknown>): Handler =>
   (req, res) => Promise.resolve(fn(req, res)).catch((error: any) => {
     if (res.headersSent) return;
     const status = error?.code === '23505' ? 409 : error?.code === '23503' ? 400 : 500;
-    res.status(status).json({ error: error instanceof Error ? error.message : 'Request failed' });
+    if (status >= 500) console.error('hybrid route failed', error);
+    // Readable for expected conflicts, generic for internals (no DB detail).
+    const message = status === 409
+      ? 'That already exists or conflicts with an existing record'
+      : status === 400
+        ? 'That references a record that does not exist'
+        : publicErrorMessage(status, error);
+    res.status(status).json({ error: message });
   });
 
 function actorId(req: Request): string {
@@ -136,23 +144,34 @@ export function registerHybridRoutes(app: Express, deps: HybridDeps): void {
     const version = String(req.body?.version || TERMS_VERSION);
     if (version !== TERMS_VERSION) return res.status(400).json({ error: `Current terms version is ${TERMS_VERSION}` });
     const tenantId = req.body?.tenant_id || null;
-    const existing = await q(
-      `SELECT id FROM terms_acceptances WHERE user_id = $1 AND version = $2
-        AND tenant_id IS NOT DISTINCT FROM $3`,
-      [actorId(req), version, tenantId],
+    // ON CONFLICT against the unique indexes: two concurrent accepts of the
+    // same version record one acceptance, not two.
+    const inserted = await q(
+      `INSERT INTO terms_acceptances (tenant_id, user_id, version, ip) VALUES ($1, $2, $3, $4)
+       ON CONFLICT DO NOTHING RETURNING id`,
+      [tenantId, actorId(req), version, req.ip || null],
     );
-    if (!existing.rows[0]) {
-      await q(
-        'INSERT INTO terms_acceptances (tenant_id, user_id, version, ip) VALUES ($1, $2, $3, $4)',
-        [tenantId, actorId(req), version, req.ip || null],
-      );
-      await audit(req, 'terms.accept', version);
-    }
+    if (inserted.rows[0]) await audit(req, 'terms.accept', version);
     res.json({ accepted: true, version });
   }));
 
   // ------------------------------------------------------------- Overview
-  app.get('/api/hybrid/overview', requireAuth, wrap(async (_req, res) => {
+  app.get('/api/hybrid/overview', requireAuth, wrap(async (req, res) => {
+    const actorTenant = (req as any).novaUser?.tenantId;
+    if (actorTenant && (req as any).novaUser?.role !== 'admin') {
+      const scoped = await q(`
+        SELECT
+          (SELECT COUNT(*)::int FROM directory_groups WHERE tenant_id = $1) AS groups,
+          (SELECT COUNT(*)::int FROM devices WHERE tenant_id = $1) AS devices,
+          (SELECT COUNT(*)::int FROM policies WHERE tenant_id = $1) AS policies,
+          (SELECT COUNT(*)::int FROM oidc_clients WHERE tenant_id = $1) AS oidc_clients,
+          (SELECT COUNT(*)::int FROM mailboxes WHERE tenant_id = $1) AS mailboxes,
+          (SELECT COUNT(*)::int FROM nova_sites WHERE tenant_id = $1) AS sites,
+          (SELECT COUNT(*)::int FROM backup_jobs WHERE tenant_id = $1) AS backup_jobs,
+          (SELECT COUNT(*)::int FROM stack_services WHERE tenant_id = $1) AS stack_services`,
+        [actorTenant]);
+      return res.json({ counts: { ...scoped.rows[0], tenants: 1 }, scope: 'tenant' });
+    }
     const counts = await q(`
       SELECT
         (SELECT COUNT(*)::int FROM tenants) AS tenants,
@@ -1242,6 +1261,32 @@ export function registerHybridRoutes(app: Express, deps: HybridDeps): void {
     const client = await q('SELECT * FROM oidc_clients WHERE client_id = $1', [clientId]);
     const row = client.rows[0];
     if (!row) return res.status(400).json({ error: 'invalid_client' });
+    // The session alone is not enough: account must still be active, not
+    // owing a password change, and inside the client's tenant.
+    const actor = await q(
+      `SELECT role, tenant_id, must_change_password FROM users
+       WHERE id = $1 AND active = TRUE`, [userId]);
+    const actorRow = actor.rows[0];
+    if (!actorRow) return res.redirect(302, `/?returnTo=${encodeURIComponent(req.originalUrl)}`);
+    if (actorRow.must_change_password) {
+      return res.status(403).json({ error: 'Change your temporary password before single sign-on' });
+    }
+    if (row.tenant_id && !canAccessTenant(
+      { role: actorRow.role, tenantId: actorRow.tenant_id ? String(actorRow.tenant_id) : null },
+      String(row.tenant_id))) {
+      return res.status(403).json({ error: 'This application belongs to another tenant' });
+    }
+    const requestedScopes = String(req.query.scope || 'openid').split(/\s+/).filter(Boolean);
+    const allowedScopes: string[] = Array.isArray(row.scopes) && row.scopes.length
+      ? row.scopes : ['openid', 'profile', 'email', 'groups', 'roles'];
+    if (!requestedScopes.includes('openid')
+        || requestedScopes.some((scope) => !allowedScopes.includes(scope))) {
+      return res.status(400).json({ error: 'invalid_scope' });
+    }
+    if (Array.isArray(row.grant_types) && row.grant_types.length
+        && !row.grant_types.includes('authorization_code')) {
+      return res.status(400).json({ error: 'unauthorized_client' });
+    }
     if (!row.redirect_uris.includes(redirectUri)) {
       return res.status(400).json({ error: 'invalid_redirect_uri' });
     }
@@ -1269,7 +1314,8 @@ export function registerHybridRoutes(app: Express, deps: HybridDeps): void {
 
   async function claimsForUser(userId: string, tenantId: string | null): Promise<Record<string, unknown>> {
     const user = await q(
-      'SELECT id, email, display_name, role, upn, tenant_id, department, job_title FROM users WHERE id = $1',
+      `SELECT id, email, display_name, role, upn, tenant_id, department, job_title, email_verified_at
+       FROM users WHERE id = $1 AND active = TRUE`,
       [userId]);
     const row = user.rows[0];
     if (!row) return {};
@@ -1281,9 +1327,10 @@ export function registerHybridRoutes(app: Express, deps: HybridDeps): void {
     return {
       sub: row.id,
       email: row.email,
+      email_verified: Boolean(row.email_verified_at),
       name: row.display_name,
       upn: row.upn || row.email,
-      tenant_id: tenantId || row.tenant_id,
+      tenant_id: row.tenant_id || tenantId,
       department: row.department,
       job_title: row.job_title,
       groups: groupNames,
@@ -1328,7 +1375,11 @@ export function registerHybridRoutes(app: Express, deps: HybridDeps): void {
     const client = await q('SELECT * FROM oidc_clients WHERE client_id = $1', [clientId]);
     const row = client.rows[0];
     if (!row) return null;
-    if (row.client_secret_hash && row.client_secret_hash !== sha256Hex(secret)) return null;
+    if (row.client_secret_hash) {
+      const expected = Buffer.from(String(row.client_secret_hash));
+      const given = Buffer.from(sha256Hex(secret));
+      if (expected.length !== given.length || !crypto.timingSafeEqual(expected, given)) return null;
+    }
     return row;
   };
 
@@ -1336,6 +1387,10 @@ export function registerHybridRoutes(app: Express, deps: HybridDeps): void {
     const grant = String(req.body?.grant_type || '');
     const client = await clientFromRequest(req);
     if (!client) return res.status(401).json({ error: 'invalid_client' });
+    if (Array.isArray(client.grant_types) && client.grant_types.length
+        && !client.grant_types.includes(grant)) {
+      return res.status(400).json({ error: 'unauthorized_client' });
+    }
 
     if (grant === 'authorization_code') {
       const codeHash = sha256Hex(String(req.body?.code || ''));
@@ -1349,7 +1404,11 @@ export function registerHybridRoutes(app: Express, deps: HybridDeps): void {
       if (row.code_challenge && !pkceVerify(String(req.body?.code_verifier || ''), row.code_challenge)) {
         return res.status(400).json({ error: 'invalid_grant', error_description: 'PKCE verification failed' });
       }
-      await q('UPDATE oauth_codes SET used_at = NOW() WHERE code_hash = $1', [codeHash]);
+      // Atomic single-use claim: concurrent exchanges of one code, one wins.
+      const claimed = await q(
+        `UPDATE oauth_codes SET used_at = NOW()
+         WHERE code_hash = $1 AND used_at IS NULL RETURNING code_hash`, [codeHash]);
+      if (!claimed.rows[0]) return res.status(400).json({ error: 'invalid_grant' });
       return res.json(await issueTokens(req, client, row.user_id, row.scope, row.nonce));
     }
 
@@ -1369,7 +1428,16 @@ export function registerHybridRoutes(app: Express, deps: HybridDeps): void {
       if (new Date(row.expires_at) < new Date()) {
         return res.status(400).json({ error: 'invalid_grant', error_description: 'Refresh token expired' });
       }
-      await q('UPDATE oauth_refresh_tokens SET revoked_at = NOW() WHERE token_hash = $1', [tokenHash]);
+      // Atomic rotation claim: two users/devices racing one refresh token
+      // cannot both mint a successor; the loser is treated as reuse.
+      const claimed = await q(
+        `UPDATE oauth_refresh_tokens SET revoked_at = NOW()
+         WHERE token_hash = $1 AND revoked_at IS NULL RETURNING token_hash`, [tokenHash]);
+      if (!claimed.rows[0]) {
+        await q('UPDATE oauth_refresh_tokens SET revoked_at = NOW() WHERE family_id = $1 AND revoked_at IS NULL',
+          [row.family_id]);
+        return res.status(400).json({ error: 'invalid_grant', error_description: 'Refresh token reuse detected; family revoked' });
+      }
       return res.json(await issueTokens(req, client, row.user_id, row.scope, null, row.family_id));
     }
 
@@ -1397,11 +1465,15 @@ export function registerHybridRoutes(app: Express, deps: HybridDeps): void {
       const verified = verifyJwtRs256(bearer, k.public_key_pem);
       if (verified.valid) { payload = verified.payload; break; }
     }
-    if (!payload) return res.status(401).json({ error: 'invalid_token' });
+    // An ID token is not an access token (auth/session/token separation).
+    if (!payload || payload.token_use !== 'access') {
+      return res.status(401).json({ error: 'invalid_token' });
+    }
     const client = await q('SELECT * FROM oidc_clients WHERE client_id = $1', [String(payload.aud || '')]);
     const claims = mapClaims(
       await claimsForUser(String(payload.sub), client.rows[0]?.tenant_id || null),
       client.rows[0]?.claims_mapping);
+    if (!claims.sub) return res.status(401).json({ error: 'invalid_token' });
     res.json(claims);
   }));
 
@@ -1759,9 +1831,18 @@ export function registerHybridRoutes(app: Express, deps: HybridDeps): void {
   app.get('/api/hybrid/:entity', requireAuth, wrap(async (req, res) => {
     const def = ENTITIES[req.params.entity];
     if (!def) return res.status(404).json({ error: 'Unknown entity' });
-    const tenantId = req.query.tenantId ? String(req.query.tenantId) : null;
-    const rows = def.tenantColumn && tenantId
-      ? await q(`SELECT * FROM ${def.table} WHERE ${def.tenantColumn} = $1 ORDER BY created_at DESC LIMIT 500`, [tenantId])
+    // Tenant isolation comes from the signed-in account, never from a
+    // caller-supplied tenantId alone: a tenant-bound non-admin is pinned
+    // to their tenant and denied another tenant's rows.
+    const actor = {
+      role: String((req as any).novaUser?.role || ''),
+      tenantId: (req as any).novaUser?.tenantId ? String((req as any).novaUser.tenantId) : null,
+    };
+    const requested = req.query.tenantId ? String(req.query.tenantId) : null;
+    const scope = def.tenantColumn ? tenantScope(actor, requested) : { mode: 'all' as const, tenantId: null };
+    if (scope.mode === 'deny') return res.json([]);
+    const rows = def.tenantColumn && scope.mode === 'tenant'
+      ? await q(`SELECT * FROM ${def.table} WHERE ${def.tenantColumn} = $1 ORDER BY created_at DESC LIMIT 500`, [scope.tenantId])
       : await q(`SELECT * FROM ${def.table} ORDER BY created_at DESC LIMIT 500`);
     // Never leak stored secret hashes.
     res.json(rows.rows.map(({ client_secret_hash, key_hash, enrollment_code_hash, token_hash, password_hash, ...rest }: any) => rest));
@@ -1827,8 +1908,12 @@ export function registerHybridRoutes(app: Express, deps: HybridDeps): void {
     if (!def) return res.status(404).json({ error: 'Unknown entity' });
     const r = await q(`SELECT * FROM ${def.table} WHERE id = $1`, [req.params.id]);
     const row = r.rows[0];
-    const tenantId = req.query.tenantId ? String(req.query.tenantId) : null;
-    if (!row || (def.tenantColumn && !assertTenantAccess(row[def.tenantColumn], tenantId))) {
+    const actor = {
+      role: String((req as any).novaUser?.role || ''),
+      tenantId: (req as any).novaUser?.tenantId ? String((req as any).novaUser.tenantId) : null,
+    };
+    if (!row || (def.tenantColumn && !canAccessTenant(
+      actor, row[def.tenantColumn] ? String(row[def.tenantColumn]) : null))) {
       return res.status(404).json({ error: 'Not found' });
     }
     const { client_secret_hash, key_hash, enrollment_code_hash, token_hash, password_hash, ...safe } = row;
