@@ -63,6 +63,15 @@ with real status, Needs attention / Suite health panels, Settings with
 Terms and About. *Endless solutions. Endless support.* See
 [docs/NOVAGATE-HORIZON.md](docs/NOVAGATE-HORIZON.md).
 
+## NovaMail
+
+Real SMTP receive, authenticated submission (sender ownership enforced),
+IMAP4rev1 mailbox access and an outbound MX relay queue over the same
+PostgreSQL mailboxes the admin plane manages — opt-in by
+`NOVAMAIL_SMTP_PORT` / `NOVAMAIL_SUBMISSION_PORT` / `NOVAMAIL_IMAP_PORT` /
+`NOVAMAIL_RELAY=1`, plain text (no STARTTLS/DKIM yet), POP3/CalDAV/CardDAV
+not built. See [docs/NOVAMAIL.md](docs/NOVAMAIL.md).
+
 ## Licensing
 
 NovaCloud is privately developed proprietary software. Source availability in this repository does **not** grant permission to copy, redistribute, modify, sublicense, resell, host for third parties, or deploy the software outside expressly authorized development/evaluation use.

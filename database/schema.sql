@@ -952,3 +952,50 @@ CREATE TABLE IF NOT EXISTS graph_edges (
 );
 CREATE INDEX IF NOT EXISTS graph_edges_from_idx ON graph_edges(instance_id, from_node);
 CREATE INDEX IF NOT EXISTS graph_edges_to_idx ON graph_edges(instance_id, to_node);
+
+-- NovaMail data plane: real message store behind SMTP/IMAP. Folders carry
+-- stable UIDVALIDITY and a monotonic next_uid; messages keep raw RFC 5322
+-- bytes; external mail waits in the outbound queue until the MX relay
+-- actually delivers it (never marked sent early).
+CREATE TABLE IF NOT EXISTS mail_folders (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  mailbox_id UUID NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  uid_validity BIGINT NOT NULL,
+  next_uid BIGINT NOT NULL DEFAULT 1,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (mailbox_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS mail_messages (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  mailbox_id UUID NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
+  folder_id UUID NOT NULL REFERENCES mail_folders(id) ON DELETE CASCADE,
+  uid BIGINT NOT NULL,
+  message_id TEXT,
+  envelope_from TEXT NOT NULL DEFAULT '',
+  subject TEXT,
+  raw BYTEA NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  flags TEXT[] NOT NULL DEFAULT '{}',
+  internal_date TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (folder_id, uid)
+);
+CREATE INDEX IF NOT EXISTS mail_messages_mailbox_idx ON mail_messages(mailbox_id);
+CREATE INDEX IF NOT EXISTS mail_messages_folder_uid_idx ON mail_messages(folder_id, uid);
+
+CREATE TABLE IF NOT EXISTS mail_outbound_queue (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  envelope_from TEXT NOT NULL DEFAULT '',
+  recipient TEXT NOT NULL,
+  raw BYTEA NOT NULL,
+  status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','sent','failed')),
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS mail_outbound_queue_due_idx
+  ON mail_outbound_queue(status, next_attempt_at);
