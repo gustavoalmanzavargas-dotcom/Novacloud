@@ -12,9 +12,8 @@
 // canonical form (no insignificant whitespace, namespace nodes first,
 // attributes sorted, empty elements expanded) so a conforming SP's own
 // canonicalization reproduces the exact bytes we digested; interop with a
-// given SP is still unproven until tested against it. The Kerberos KDC
-// wire protocol is NOT built here — principal registry + RFC 3962 key
-// derivation only, and the status API says so.
+// given SP is still unproven until tested against it. Kerberos key
+// derivation lives here; the KDC wire protocol is server/kerberosKdc.ts.
 import crypto from 'node:crypto';
 
 // ---------------------------------------------------------------------------
@@ -468,8 +467,7 @@ export function escapeDnValue(value: string): string {
 
 // ---------------------------------------------------------------------------
 // Kerberos principal keys (RFC 3962 AES256-CTS-HMAC-SHA1-96 string-to-key).
-// The KDC wire protocol is not built; this is the real key derivation a
-// KDC would use, so principals registered now carry correct keys later.
+// The KDC in server/kerberosKdc.ts authenticates with exactly these keys.
 // ---------------------------------------------------------------------------
 function nFold(input: Buffer, outBits: number): Buffer {
   // RFC 3961 n-fold.
