@@ -17,6 +17,8 @@ an outbound MX relay queue, all over PostgreSQL (`mail_folders`,
 | `NOVAMAIL_RELAY=1` | Outbound relay worker | Every minute, delivers queued mail to each recipient domain's MX hosts (implicit-MX fallback); 4xx/connection failures requeue with backoff, 5xx or 10 attempts → failed |
 | `NOVAMAIL_HOSTNAME` | SMTP greeting / EHLO name | Default `novamail.local` |
 | `NOVAMAIL_MAX_MESSAGE_BYTES` | Size cap | Default 25 MiB; advertised in EHLO SIZE, enforced on DATA/APPEND |
+| `NOVAMAIL_TLS_CERT_FILE` + `NOVAMAIL_TLS_KEY_FILE` | STARTTLS | PEM pair; STARTTLS advertised on SMTP, submission and IMAP. Submission AUTH and IMAP LOGIN then require TLS first (AUTH not advertised pre-TLS; IMAP advertises LOGINDISABLED). Without the files, listeners are plain text and the status API says so |
+| `NOVAMAIL_DKIM_DOMAIN` + `NOVAMAIL_DKIM_SELECTOR` + `NOVAMAIL_DKIM_PRIVATE_KEY_FILE` | DKIM signing | rsa-sha256, relaxed/relaxed, From oversigned. Authenticated submission mail from the domain is signed before delivery/queue/Sent; queued mail is signed at relay time if unsigned. Inbound receive traffic is never signed. `GET /api/novamail/status` reports the exact selector TXT record to publish in DNS |
 
 Live state: `GET /api/novamail/status` (authenticated) reports each
 listener honestly as listening/not-enabled plus real domain/mailbox/message/
@@ -42,15 +44,26 @@ queued counts. Admin: `GET /api/novamail/queue`,
   does not.
 - **Relay**: real SMTP client to MX hosts; a message is marked `sent` only
   after the receiving MX accepts DATA. Failures stay queued with the error
-  recorded — external mail is never reported sent early.
+  recorded — external mail is never reported sent early. When the MX
+  advertises STARTTLS the relay upgrades (certificate verified by default);
+  a failed handshake keeps the mail queued for retry instead of silently
+  downgrading to plaintext.
+- **STARTTLS**: SMTP/submission/IMAP upgrade in place (RFC 3207 / RFC 3501),
+  session state reset after upgrade, pipelined plaintext discarded.
+- **DKIM**: sign + verify helpers (`server/novamailCore.ts`), including the
+  DNS TXT record rendering and public-key parsing from a TXT value for
+  inbound verification. Publishing DNS stays an operator action.
 
 ## Honest limits
 
-- **Plain text only**: no STARTTLS yet (SMTP or IMAP) — run on a private
-  network or behind a TLS-terminating proxy, same as NovaGate LDAP.
+- **Plain text until configured**: STARTTLS needs the operator's PEM cert/key
+  files; DKIM needs the operator's private key file plus publishing the
+  selector TXT record in DNS. The status API reports configured /
+  not-configured honestly for both. No implicit-TLS ports (465/993) yet —
+  STARTTLS on the standard ports is the built path.
 - No POP3, CalDAV, CardDAV, ActiveSync, MAPI or EWS (status API says so).
-- No DKIM signing yet (selector/SPF/DMARC administration exists; signing
-  and DNS publishing are operator work still to build).
+- SPF/DMARC evaluation of inbound mail is not built; DKIM verification
+  helpers exist but inbound policy enforcement is still to build.
 - Shared/room/equipment mailboxes without an owning directory user can
   receive mail but cannot log in; delegate access is not built.
 - No IMAP IDLE/MOVE/THREAD/SORT/CONDSTORE, no Sieve/rules, no spam/AV

@@ -2,6 +2,7 @@
 // envelope rendering, SMTP dot-stuffing. No I/O here; the protocol servers
 // and stores live in novamail.ts. Nothing in this file invents mail data —
 // every value is parsed from the real message bytes.
+import crypto from 'node:crypto';
 
 export const DEFAULT_FOLDERS = ['INBOX', 'Sent', 'Drafts', 'Trash', 'Junk'] as const;
 export const SYSTEM_FLAGS = ['\\Seen', '\\Answered', '\\Flagged', '\\Deleted', '\\Draft'] as const;
@@ -230,4 +231,217 @@ export class MailQuotaError extends Error {
     super(`Mailbox ${address} is over quota`);
     this.name = 'MailQuotaError';
   }
+}
+
+// ---------------------------------------------------------------------------
+// DKIM (RFC 6376) rsa-sha256 signing + verification. Relaxed/relaxed is
+// what NovaMail signs with; verification also accepts simple canonicalization
+// so inbound signatures from other servers can be checked. The private key
+// is operator-supplied (env file path) — never generated silently and never
+// logged. Publishing the selector TXT record stays an operator DNS action;
+// dkimDnsRecord() renders the exact record to publish.
+// ---------------------------------------------------------------------------
+export interface DkimSignOptions {
+  domain: string;
+  selector: string;
+  privateKeyPem: string;
+  /** Header names to sign; defaults to the usual identity headers present. */
+  headers?: string[];
+  timestampSeconds?: number;
+}
+
+const DKIM_DEFAULT_HEADERS = [
+  'from', 'to', 'cc', 'subject', 'date', 'message-id', 'mime-version',
+  'content-type', 'reply-to',
+];
+
+interface RawHeader { name: string; raw: string }
+
+function splitMessage(raw: Buffer): { headers: RawHeader[]; body: Buffer } {
+  const text = raw.toString('latin1');
+  const splitAt = text.indexOf('\r\n\r\n');
+  const splitLf = text.indexOf('\n\n');
+  let head: string; let bodyStart: number;
+  if (splitAt >= 0 && (splitLf < 0 || splitAt <= splitLf)) {
+    head = text.slice(0, splitAt); bodyStart = splitAt + 4;
+  } else if (splitLf >= 0) {
+    head = text.slice(0, splitLf); bodyStart = splitLf + 2;
+  } else {
+    head = text; bodyStart = raw.length;
+  }
+  const headers: RawHeader[] = [];
+  for (const line of head.split(/\r\n|\n/)) {
+    if (/^[ \t]/.test(line) && headers.length) {
+      headers[headers.length - 1].raw += `\r\n${line}`;
+      continue;
+    }
+    const colon = line.indexOf(':');
+    if (colon <= 0) continue;
+    headers.push({ name: line.slice(0, colon).trim().toLowerCase(), raw: line });
+  }
+  return { headers, body: raw.subarray(bodyStart) };
+}
+
+function canonHeaderRelaxed(raw: string): string {
+  const colon = raw.indexOf(':');
+  const name = raw.slice(0, colon).trim().toLowerCase();
+  const value = raw.slice(colon + 1).replace(/\r\n[ \t]+/g, ' ')
+    .replace(/[ \t]+/g, ' ').trim();
+  return `${name}:${value}`;
+}
+
+function canonHeader(raw: string, mode: string): string {
+  return mode === 'simple' ? raw : canonHeaderRelaxed(raw);
+}
+
+function canonBody(body: Buffer, mode: string): Buffer {
+  const text = body.toString('latin1').replace(/\r\n|\r|\n/g, '\r\n');
+  if (mode === 'simple') {
+    if (!text) return Buffer.from('\r\n', 'latin1');
+    return Buffer.from(text.endsWith('\r\n') ? text : `${text}\r\n`, 'latin1');
+  }
+  const lines = text.split('\r\n').map((line) =>
+    line.replace(/[ \t]+/g, ' ').replace(/[ \t]+$/, ''));
+  while (lines.length && lines[lines.length - 1] === '') lines.pop();
+  if (!lines.length) return Buffer.alloc(0);
+  return Buffer.from(`${lines.join('\r\n')}\r\n`, 'latin1');
+}
+
+function pickHeaders(headers: RawHeader[], names: string[], mode: string): string[] {
+  // Bottom-up per RFC 6376 so a header prepended later cannot shadow the
+  // signed instance. A named header that is absent canonicalizes as empty
+  // (that is how oversigning From works).
+  const used = new Set<number>();
+  return names.map((name) => {
+    for (let i = headers.length - 1; i >= 0; i -= 1) {
+      if (!used.has(i) && headers[i].name === name) {
+        used.add(i);
+        return canonHeader(headers[i].raw, mode);
+      }
+    }
+    return `${name}:`;
+  });
+}
+
+function foldSignatureHeader(value: string): string {
+  const parts: string[] = [];
+  let line = 'DKIM-Signature:';
+  for (const token of value.split('; ')) {
+    const piece = parts.length || line !== 'DKIM-Signature:' ? `${token};` : `${token};`;
+    if (line.length + piece.length + 1 > 76 && line !== 'DKIM-Signature:') {
+      parts.push(line);
+      line = `\t${piece}`;
+    } else {
+      line = `${line} ${piece}`;
+    }
+  }
+  parts.push(line.replace(/;$/, ''));
+  return parts.join('\r\n');
+}
+
+/** Sign a raw message; returns a new buffer with DKIM-Signature prepended. */
+export function dkimSign(raw: Buffer, options: DkimSignOptions): Buffer {
+  const domain = options.domain.trim().toLowerCase();
+  const selector = options.selector.trim().toLowerCase();
+  if (!/^[a-z0-9.-]+$/.test(domain) || !/^[a-z0-9._-]+$/.test(selector)) {
+    throw new Error('DKIM domain/selector is invalid');
+  }
+  const { headers, body } = splitMessage(raw);
+  if (!headers.some((h) => h.name === 'from')) {
+    throw new Error('DKIM requires a From header');
+  }
+  const present = new Set(headers.map((h) => h.name));
+  const signed = (options.headers || DKIM_DEFAULT_HEADERS)
+    .map((h) => h.toLowerCase())
+    .filter((h) => h === 'from' || present.has(h));
+  // Oversign From: a second From added after signing breaks verification.
+  const headerList = [...signed, 'from'];
+  const bodyHash = crypto.createHash('sha256')
+    .update(canonBody(body, 'relaxed')).digest('base64');
+  const timestamp = options.timestampSeconds || Math.floor(Date.now() / 1000);
+  const unsigned = `v=1; a=rsa-sha256; c=relaxed/relaxed; d=${domain}; ` +
+    `s=${selector}; t=${timestamp}; h=${headerList.join(':')}; ` +
+    `bh=${bodyHash}; b=`;
+  const signingInput = [
+    ...pickHeaders(headers, headerList, 'relaxed'),
+    canonHeaderRelaxed(`DKIM-Signature: ${unsigned}`),
+  ].join('\r\n');
+  const signature = crypto.sign('RSA-SHA256', Buffer.from(signingInput, 'latin1'),
+    options.privateKeyPem).toString('base64');
+  const header = foldSignatureHeader(`${unsigned}${signature}`);
+  return Buffer.concat([Buffer.from(`${header}\r\n`, 'latin1'), raw]);
+}
+
+export function dkimAlreadySigned(raw: Buffer, domain: string, selector: string): boolean {
+  const { headers } = splitMessage(raw);
+  return headers.some((h) => h.name === 'dkim-signature'
+    && new RegExp(`\\bd=${domain.replace(/\./g, '\\.')}\\b`, 'i').test(h.raw)
+    && new RegExp(`\\bs=${selector}\\b`, 'i').test(h.raw));
+}
+
+export interface DkimVerifyResult {
+  valid: boolean;
+  reason: string;
+  domain?: string;
+  selector?: string;
+}
+
+/** Verify the first DKIM-Signature against a supplied public key (PEM). */
+export function dkimVerify(raw: Buffer, publicKeyPem: string): DkimVerifyResult {
+  const { headers, body } = splitMessage(raw);
+  const sigIndex = headers.findIndex((h) => h.name === 'dkim-signature');
+  if (sigIndex < 0) return { valid: false, reason: 'no DKIM-Signature header' };
+  const sigHeader = headers[sigIndex];
+  const tags = new Map<string, string>();
+  for (const part of sigHeader.raw.slice(sigHeader.raw.indexOf(':') + 1).split(';')) {
+    const eq = part.indexOf('=');
+    if (eq > 0) tags.set(part.slice(0, eq).trim().toLowerCase(),
+      part.slice(eq + 1).replace(/\s+/g, ''));
+  }
+  const domain = tags.get('d'); const selector = tags.get('s');
+  if (tags.get('v') !== '1' || tags.get('a') !== 'rsa-sha256' || !domain || !selector) {
+    return { valid: false, reason: 'unsupported DKIM signature', domain, selector };
+  }
+  const [headerMode, bodyMode] = (tags.get('c') || 'simple/simple').split('/');
+  const bodyHash = crypto.createHash('sha256')
+    .update(canonBody(body, bodyMode || 'simple')).digest('base64');
+  if (bodyHash !== tags.get('bh')) {
+    return { valid: false, reason: 'body hash mismatch', domain, selector };
+  }
+  const signedNames = (tags.get('h') || '').split(':').filter(Boolean);
+  const rest = headers.filter((_, i) => i !== sigIndex);
+  const unsignedRaw = sigHeader.raw.replace(/(\bb=)[^;]*/i, '$1');
+  const signingInput = [
+    ...pickHeaders(rest, signedNames, headerMode || 'simple'),
+    canonHeader(unsignedRaw, headerMode || 'simple'),
+  ].join('\r\n');
+  try {
+    const valid = crypto.verify('RSA-SHA256', Buffer.from(signingInput, 'latin1'),
+      publicKeyPem, Buffer.from(tags.get('b') || '', 'base64'));
+    return { valid, reason: valid ? 'signature verified' : 'signature mismatch', domain, selector };
+  } catch (error) {
+    return { valid: false, reason: `verify failed: ${(error as Error).message}`, domain, selector };
+  }
+}
+
+/** Exact DNS TXT record the operator publishes for this selector. */
+export function dkimDnsRecord(domain: string, selector: string, publicKeyPem: string): {
+  name: string; type: 'TXT'; value: string;
+} {
+  const der = crypto.createPublicKey(publicKeyPem)
+    .export({ type: 'spki', format: 'der' }).toString('base64');
+  return {
+    name: `${selector}._domainkey.${domain}`,
+    type: 'TXT',
+    value: `v=DKIM1; k=rsa; p=${der}`,
+  };
+}
+
+/** Public key PEM from a DKIM DNS TXT value (for inbound verification). */
+export function dkimPublicKeyFromDnsTxt(txt: string): string {
+  const match = /(?:^|;)\s*p=([A-Za-z0-9+/= \t]+)/.exec(txt);
+  if (!match) throw new Error('DKIM TXT record has no p= key');
+  const der = Buffer.from(match[1].replace(/\s+/g, ''), 'base64');
+  return crypto.createPublicKey({ key: der, format: 'der', type: 'spki' })
+    .export({ type: 'spki', format: 'pem' }).toString();
 }
