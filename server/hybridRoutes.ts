@@ -175,9 +175,9 @@ export function registerHybridRoutes(app: Express, deps: HybridDeps): void {
       counts: counts.rows[0],
       // Honest parity: control plane vs protocol/data plane, no equivalence claims.
       parity: [
-        { row: 'AD DS -> Entra ID (directory)', state: 'partial', detail: 'Tenants/domains/OUs/users/groups/devices/roles + UPN login. No LDAP/Kerberos, conditional-access depth, or B2B yet.' },
+        { row: 'AD DS -> Entra ID (directory)', state: 'partial', detail: 'Tenants/domains/OUs/users/groups/devices/roles + UPN login, NovaGate LDAP server (simple bind/search/add/modify/delete, journaled), RSAT-style ops + both-ways replication journal, Kerberos principal registry (KDC protocol not built). No conditional-access depth or B2B yet.' },
         { row: 'GPO -> Intune (policy)', state: 'partial', detail: 'Typed catalog, links, enforced/precedence, RSoP, agent result reporting. Apply depends on NexusRMM/NovaMDM/Nova agent reporting from real devices.' },
-        { row: 'AD FS -> federation', state: 'partial', detail: 'OIDC provider (code+PKCE, refresh rotation/reuse detection, JWKS, claims mapping). SAML: SP registry only; assertion signing not built (needs vetted XMLDSig + interop test).' },
+        { row: 'AD FS -> federation', state: 'partial', detail: 'OIDC provider (code+PKCE, refresh rotation/reuse detection, JWKS, claims mapping) + NovaGate SAML 2.0 IdP (enveloped XMLDSig RSA-SHA256 assertion signing, IdP metadata, SP registry ACS). Per-SP interop still to prove; AuthnRequest signatures not verified yet.' },
         { row: 'SCCM -> Configuration Manager', state: 'partial', detail: 'Collections/packages/deployments/inventory/baselines control plane; execution via NexusRMM/NovaMDM adapters when configured, results from agent reports only.' },
         { row: 'MDT -> Autopilot', state: 'partial', detail: 'Registrations/profiles/task sequences + exact-match provisioning; imaging via ReForge. No zero-touch real-device proof yet.' },
         { row: 'WSUS -> Nova Update', state: 'partial', detail: 'Catalog from agent reports only, approvals/rings/promotion gate, compliance reporting. No WSUS protocol compatibility.' },
@@ -708,8 +708,10 @@ export function registerHybridRoutes(app: Express, deps: HybridDeps): void {
     const r = await q('SELECT COUNT(*)::int AS count FROM saml_service_providers');
     res.json({
       registeredServiceProviders: r.rows[0].count,
-      sso: 'not-built',
-      note: 'SAML SP registry is real; assertion signing is not built. It requires a vetted XMLDSig library and interop testing — hand-rolled XML signing will not be shipped. Use OIDC federation meanwhile.',
+      sso: 'built',
+      metadataUrl: '/saml/metadata',
+      ssoUrl: '/saml/sso',
+      note: 'NovaGate SAML 2.0 IdP: enveloped XMLDSig RSA-SHA256 assertion signing (exclusive C14N), IdP metadata, POST binding to the registered ACS. Interop proven against NovaGate\'s own verifier; test each real SP before production reliance. AuthnRequest signatures are not verified yet.',
     });
   }));
 

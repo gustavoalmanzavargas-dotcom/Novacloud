@@ -1,6 +1,7 @@
 import {StrictMode} from 'react';
 import {createRoot} from 'react-dom/client';
 import App from './App.tsx';
+import HorizonApp from './horizon/HorizonApp.tsx';
 import './index.css';
 
 const rootElement = document.getElementById('root');
@@ -33,8 +34,13 @@ window.addEventListener('unhandledrejection', (event) => {
   if (!rootElement.childElementCount) showStartupError(reason);
 });
 
+// Nova Horizon (suite entrance) lives at /horizon, separate from the
+// NovaCloud infrastructure console at /. Same account, same session.
+const isHorizon = window.location.pathname === '/horizon'
+  || window.location.pathname.startsWith('/horizon/');
+
 createRoot(rootElement).render(
   <StrictMode>
-    <App />
+    {isHorizon ? <HorizonApp /> : <App />}
   </StrictMode>,
 );

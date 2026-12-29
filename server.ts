@@ -15,6 +15,7 @@ import http from 'http';
 import net from 'net';
 import { novaAgentConfigured, novaAgentRequest, novaAgentUpload } from './server/novaAgentClient';
 import { registerHybridRoutes } from './server/hybridRoutes';
+import { registerNovaGateRoutes } from './server/novagateRoutes';
 import {
   cachedClusterSummary, cachedSessionUser, invalidateClusterCache,
   invalidateSessionUser, loginRateLimit, novaEngineStats, peekClusterSummary,
@@ -428,6 +429,11 @@ async function requireAdmin(req: Request, res: Response, next: NextFunction) {
 // SCCM/WSUS/MDT control planes, hybrid sync, NovaMail/Sites administration,
 // managed SQL, stack registry, Terms). See server/hybridRoutes.ts.
 registerHybridRoutes(app, { pool, requireAuth, requireAdmin });
+
+// NovaGate identity (SAML signing, LDAP, Kerberos registry, RSAT-style
+// journaled ops + both-ways replication), managed graph service, and the
+// Nova Horizon suite entrance API. See server/novagateRoutes.ts.
+registerNovaGateRoutes(app, { pool, requireAuth, requireAdmin });
 
 app.post('/api/shell/exec', requireAdmin, async (req, res) => {
   const command = String(req.body?.command || '').trim();
