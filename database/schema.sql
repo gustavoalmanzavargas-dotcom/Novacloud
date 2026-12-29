@@ -796,3 +796,17 @@ CREATE TABLE IF NOT EXISTS terms_acceptances (
   accepted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   UNIQUE (user_id, version, tenant_id)
 );
+
+-- Nova Sites document data plane: content-addressed blobs (dedup by sha256),
+-- checkout timestamps, sharing-link revocation + access accounting.
+CREATE TABLE IF NOT EXISTS site_document_blobs (
+  sha256 TEXT PRIMARY KEY,
+  content BYTEA NOT NULL,
+  size_bytes BIGINT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+ALTER TABLE site_documents ADD COLUMN IF NOT EXISTS checked_out_at TIMESTAMPTZ;
+ALTER TABLE sharing_links ADD COLUMN IF NOT EXISTS revoked_at TIMESTAMPTZ;
+ALTER TABLE sharing_links ADD COLUMN IF NOT EXISTS access_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE sharing_links ADD COLUMN IF NOT EXISTS last_accessed_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS site_documents_library_idx ON site_documents(library_id) WHERE deleted_at IS NULL;

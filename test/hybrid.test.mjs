@@ -6,7 +6,9 @@ import {
   expandGroupMembers, generateRsaKeyPair, groupsForPrincipal,
   jwkFromPublicKey, mapClaims, matchProvisioningRegistration, pkceChallengeS256,
   pkceVerify, resolveEffectivePolicy, ringPromotionGate, signJwtRs256,
-  termsAccepted, validatePolicySettings, validateTaskSequence,
+  downloadFilename, evaluateDocumentWrite, evaluateSharingLink,
+  normalizeDocumentPath, siteRoleAllows, termsAccepted,
+  validatePolicySettings, validateTaskSequence,
   verifyJwtRs256, wouldCreateGroupCycle,
 } from '../server/hybridCore.ts';
 
@@ -165,4 +167,41 @@ test('terms gate requires current-version acceptance; text covers legal remedies
   assert.match(TERMS_BODY, /legal remedies/i);
   assert.match(TERMS_BODY, /circumvent/i);
   assert.match(TERMS_BODY, /suspend or terminate/i);
+});
+
+test('sites: document paths are normalized and traversal is rejected', () => {
+  assert.equal(normalizeDocumentPath('Reports/Q1 plan.docx'), 'Reports/Q1 plan.docx');
+  assert.equal(normalizeDocumentPath('a//./b.txt'), 'a/b.txt');
+  assert.equal(normalizeDocumentPath('a\\b.txt'), 'a/b.txt');
+  for (const bad of ['../secret', 'a/../../secret', '/etc/passwd', '', '   ', 'a\u0000b', 42, null]) {
+    assert.equal(normalizeDocumentPath(bad), null, String(bad));
+  }
+  assert.equal(downloadFilename('Reports/Q1 \"final\".docx'), 'Q1 _final_.docx');
+});
+
+test('sites: membership roles and checkout gate', () => {
+  assert.equal(siteRoleAllows('visitor', 'read'), true);
+  assert.equal(siteRoleAllows('visitor', 'write'), false);
+  assert.equal(siteRoleAllows('member', 'write'), true);
+  assert.equal(siteRoleAllows('member', 'administer'), false);
+  assert.equal(siteRoleAllows('owner', 'administer'), true);
+  assert.equal(siteRoleAllows(null, 'read'), false);
+  // New document always allowed; another holder always blocks.
+  assert.equal(evaluateDocumentWrite({ exists: false, checkoutRequired: true, checkedOutBy: null, actorId: 'u1' }).ok, true);
+  assert.equal(evaluateDocumentWrite({ exists: true, checkoutRequired: false, checkedOutBy: 'u2', actorId: 'u1' }).ok, false);
+  assert.equal(evaluateDocumentWrite({ exists: true, checkoutRequired: false, checkedOutBy: 'u2', actorId: null }).ok, false);
+  // Checkout-required library: holder may write, non-holder may not.
+  assert.equal(evaluateDocumentWrite({ exists: true, checkoutRequired: true, checkedOutBy: 'u1', actorId: 'u1' }).ok, true);
+  assert.equal(evaluateDocumentWrite({ exists: true, checkoutRequired: true, checkedOutBy: null, actorId: 'u1' }).ok, false);
+  assert.equal(evaluateDocumentWrite({ exists: true, checkoutRequired: false, checkedOutBy: null, actorId: 'u1' }).ok, true);
+});
+
+test('sites: sharing links honor revocation, expiry and view-only access', () => {
+  const now = new Date('2026-12-28T12:00:00Z');
+  assert.equal(evaluateSharingLink(null, 'view', now).status, 404);
+  assert.equal(evaluateSharingLink({ access: 'edit', expiresAt: null, revokedAt: now }, 'view', now).status, 410);
+  assert.equal(evaluateSharingLink({ access: 'edit', expiresAt: '2026-12-28T11:00:00Z', revokedAt: null }, 'view', now).status, 410);
+  assert.equal(evaluateSharingLink({ access: 'view', expiresAt: null, revokedAt: null }, 'edit', now).status, 403);
+  assert.equal(evaluateSharingLink({ access: 'view', expiresAt: '2027-01-01T00:00:00Z', revokedAt: null }, 'view', now).ok, true);
+  assert.equal(evaluateSharingLink({ access: 'edit', expiresAt: null, revokedAt: null }, 'edit', now).ok, true);
 });

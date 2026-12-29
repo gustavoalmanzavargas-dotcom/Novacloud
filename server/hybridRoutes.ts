@@ -12,6 +12,7 @@
 // NOT built in this slice; their status endpoints say so plainly. Catalogs
 // and results are populated only by real admin entry or agent reports.
 import crypto from 'node:crypto';
+import express from 'express';
 import type { Express, NextFunction, Request, Response } from 'express';
 import {
   POLICY_CATALOG, TERMS_BODY, TERMS_VERSION, assertTenantAccess,
@@ -19,7 +20,9 @@ import {
   expandGroupMembers, generateRsaKeyPair, groupsForPrincipal,
   jwkFromPublicKey, mapClaims, matchProvisioningRegistration, pkceVerify,
   randomToken, resolveEffectivePolicy, ringPromotionGate, sha256Hex,
-  signJwtRs256, validatePolicySettings, validateTaskSequence,
+  downloadFilename, evaluateDocumentWrite, evaluateSharingLink,
+  normalizeDocumentPath, signJwtRs256, siteRoleAllows,
+  validatePolicySettings, validateTaskSequence,
   verifyJwtRs256, wouldCreateGroupCycle,
   type GroupMemberEdge, type PolicyLinkInput,
 } from './hybridCore';
@@ -77,7 +80,8 @@ const ENTITIES: Record<string, EntityDef> = {
   'distribution-lists': { table: 'distribution_lists', columns: ['tenant_id', 'address', 'name'], tenantColumn: 'tenant_id' },
   'nova-sites': { table: 'nova_sites', columns: ['tenant_id', 'name', 'slug', 'template', 'owner_user_id'], tenantColumn: 'tenant_id' },
   'site-libraries': { table: 'site_libraries', columns: ['site_id', 'name', 'versioning', 'checkout_required'] },
-  'site-documents': { table: 'site_documents', columns: ['library_id', 'path', 'content_type', 'metadata', 'sha256', 'size_bytes'] },
+  // site-documents is NOT generic CRUD: documents exist only via real blob
+  // upload (see Sites data plane below), never metadata-only rows.
   'site-lists': { table: 'site_lists', columns: ['site_id', 'name', 'schema'] },
   'site-list-items': { table: 'site_list_items', columns: ['list_id', 'values'] },
   'backup-targets': { table: 'backup_targets', columns: ['tenant_id', 'name', 'type', 'endpoint', 'immutable'], tenantColumn: 'tenant_id' },
@@ -176,7 +180,7 @@ export function registerHybridRoutes(app: Express, deps: HybridDeps): void {
         { row: 'MDT -> Autopilot', state: 'partial', detail: 'Registrations/profiles/task sequences + exact-match provisioning; imaging via ReForge. No zero-touch real-device proof yet.' },
         { row: 'WSUS -> Nova Update', state: 'partial', detail: 'Catalog from agent reports only, approvals/rings/promotion gate, compliance reporting. No WSUS protocol compatibility.' },
         { row: 'Exchange -> NovaMail', state: 'partial', detail: 'Domains/mailboxes/aliases/lists/quotas/legal-hold administration. SMTP/IMAP/POP3/CalDAV/CardDAV servers not built yet.' },
-        { row: 'SharePoint -> Nova Sites', state: 'partial', detail: 'Sites/members/libraries/documents/versions/lists/sharing-link registry. No real-time coauthoring (needs WOPI editor decision), no SPFx/API compatibility.' },
+        { row: 'SharePoint -> Nova Sites', state: 'partial', detail: 'Sites/members/libraries with real blob upload/download, versioning, check-out/check-in, restore, soft-delete and resolvable/revocable sharing links (membership-enforced). No real-time coauthoring (needs WOPI editor decision), no SPFx/API compatibility, no sync client yet.' },
         { row: 'File/OneDrive + Backup -> LightNas', state: 'unverified', detail: 'Backup targets/jobs/runs + stack registry/health. LightNas SMB shares, own backup engine and Veeam interop are unverified until tested on a real LightNas; standard SMB/NFS/S3 target model only.' },
         { row: 'SQL -> managed SQL', state: 'partial', detail: 'PostgreSQL-first provisioning (real schemas), registry, metrics. No T-SQL/Azure SQL compatibility; MySQL/MariaDB/SQL Server not provisioned.' },
         { row: 'SIEM/EDR -> Horus', state: 'integration', detail: 'Stack registry, first-party OIDC client registration, real health probe. Security data stays in Horus; nothing placeholder here.' },
@@ -772,6 +776,15 @@ export function registerHybridRoutes(app: Express, deps: HybridDeps): void {
   }));
 
   app.post('/api/hybrid/sharing-links', requireAdmin, wrap(async (req, res) => {
+    const targetTables: Record<string, string> = {
+      site: 'nova_sites', library: 'site_libraries', document: 'site_documents', list: 'site_lists',
+    };
+    const table = targetTables[String(req.body?.object_type || '')];
+    if (!table || !req.body?.object_id) {
+      return res.status(400).json({ error: 'object_type (site|library|document|list) and object_id are required' });
+    }
+    const target = await q(`SELECT id FROM ${table} WHERE id = $1`, [req.body.object_id]);
+    if (!target.rows[0]) return res.status(404).json({ error: 'Sharing target not found' });
     const token = randomToken(32);
     const r = await q(
       `INSERT INTO sharing_links (object_type, object_id, token_hash, access, expires_at, created_by)
@@ -1018,6 +1031,352 @@ export function registerHybridRoutes(app: Express, deps: HybridDeps): void {
   app.post('/oauth2/end-session', (req, res) => {
     (req as any).session?.destroy(() => res.status(204).end());
   });
+
+  // ------------------------------------------- Nova Sites document data plane
+  // Real blob storage (content-addressed, deduped by sha256 in PostgreSQL),
+  // versioning, check-out/check-in, restore, soft-delete/recycle and
+  // resolvable sharing links. Membership (owner/member/visitor, direct or
+  // via directory groups) is enforced; NovaCloud admins administer all sites.
+  // No WOPI coauthoring, SPFx/API compatibility or sync client is claimed.
+  const maxUploadBytes = Number(process.env.NOVA_SITES_MAX_UPLOAD_BYTES || 25 * 1024 * 1024);
+  const rawUpload = express.raw({ type: () => true, limit: maxUploadBytes });
+
+  const siteRoleFor = async (req: Request, siteId: string): Promise<'owner' | 'member' | 'visitor' | null> => {
+    if ((req as any).novaUser?.role === 'admin') return 'owner';
+    const userId = actorId(req);
+    const site = await q('SELECT owner_user_id FROM nova_sites WHERE id = $1', [siteId]);
+    if (site.rows[0]?.owner_user_id === userId) return 'owner';
+    const groupIds = groupsForPrincipal(await loadEdges(), 'user', userId);
+    const r = await q(
+      `SELECT role FROM site_members WHERE site_id = $1
+         AND ((principal_type = 'user' AND principal_id = $2)
+           OR (principal_type = 'group' AND principal_id = ANY($3::uuid[])))`,
+      [siteId, userId, groupIds.length ? groupIds : ['00000000-0000-0000-0000-000000000000']]);
+    const rank = { visitor: 1, member: 2, owner: 3 } as const;
+    let best: 'owner' | 'member' | 'visitor' | null = null;
+    for (const row of r.rows) if (!best || rank[row.role as keyof typeof rank] > rank[best]) best = row.role;
+    return best;
+  };
+
+  const loadLibrary = async (id: string) => (await q(
+    `SELECT l.*, s.tenant_id FROM site_libraries l JOIN nova_sites s ON s.id = l.site_id WHERE l.id = $1`, [id])).rows[0];
+  const loadDocument = async (id: string) => (await q(
+    `SELECT d.*, l.site_id, l.versioning, l.checkout_required
+       FROM site_documents d JOIN site_libraries l ON l.id = d.library_id WHERE d.id = $1`, [id])).rows[0];
+
+  async function storeDocumentVersion(args: {
+    library: any; path: string; content: Buffer; contentType: string;
+    actor: string | null; comment?: string | null;
+  }): Promise<{ document: any; version: number; created: boolean } | { error: string; status: number }> {
+    const sha = crypto.createHash('sha256').update(args.content).digest('hex');
+    const existing = (await q(
+      'SELECT * FROM site_documents WHERE library_id = $1 AND path = $2',
+      [args.library.id, args.path])).rows[0];
+    const gate = evaluateDocumentWrite({
+      exists: Boolean(existing), checkoutRequired: Boolean(args.library.checkout_required),
+      checkedOutBy: existing?.checked_out_by || null, actorId: args.actor,
+    });
+    if (!gate.ok) return { error: gate.reason!, status: 409 };
+    await q(
+      `INSERT INTO site_document_blobs (sha256, content, size_bytes) VALUES ($1, $2, $3)
+       ON CONFLICT (sha256) DO NOTHING`,
+      [sha, args.content, args.content.length]);
+    let doc: any; let version: number; const created = !existing;
+    if (!existing) {
+      doc = (await q(
+        `INSERT INTO site_documents (library_id, path, current_version, size_bytes, sha256, content_type)
+         VALUES ($1, $2, 1, $3, $4, $5) RETURNING *`,
+        [args.library.id, args.path, args.content.length, sha, args.contentType])).rows[0];
+      version = 1;
+    } else if (args.library.versioning) {
+      doc = (await q(
+        `UPDATE site_documents SET current_version = current_version + 1, size_bytes = $2,
+           sha256 = $3, content_type = $4, deleted_at = NULL, updated_at = NOW()
+         WHERE id = $1 RETURNING *`,
+        [existing.id, args.content.length, sha, args.contentType])).rows[0];
+      version = doc.current_version;
+    } else {
+      doc = (await q(
+        `UPDATE site_documents SET size_bytes = $2, sha256 = $3, content_type = $4,
+           deleted_at = NULL, updated_at = NOW() WHERE id = $1 RETURNING *`,
+        [existing.id, args.content.length, sha, args.contentType])).rows[0];
+      version = doc.current_version;
+    }
+    await q(
+      `INSERT INTO site_document_versions (document_id, version, author_user_id, comment, blob_ref, sha256, size_bytes)
+       VALUES ($1, $2, $3, $4, $5, $5, $6)
+       ON CONFLICT (document_id, version) DO UPDATE
+         SET author_user_id = EXCLUDED.author_user_id, comment = EXCLUDED.comment,
+             blob_ref = EXCLUDED.blob_ref, sha256 = EXCLUDED.sha256, size_bytes = EXCLUDED.size_bytes`,
+      [doc.id, version, args.actor, args.comment || null, sha, args.content.length]);
+    return { document: doc, version, created };
+  }
+
+  const sendDocumentBytes = async (res: Response, doc: any, versionWanted: number | null) => {
+    const version = versionWanted || doc.current_version;
+    const v = (await q(
+      'SELECT * FROM site_document_versions WHERE document_id = $1 AND version = $2',
+      [doc.id, version])).rows[0];
+    if (!v) return res.status(404).json({ error: `Version ${version} not found` });
+    const blob = v.blob_ref
+      ? (await q('SELECT content FROM site_document_blobs WHERE sha256 = $1', [v.blob_ref])).rows[0]
+      : null;
+    if (!blob) {
+      return res.status(404).json({
+        error: 'No stored content for this version (metadata-only record from before blob storage). Upload the file to create a downloadable version.',
+      });
+    }
+    const content: Buffer = Buffer.isBuffer(blob.content) ? blob.content : Buffer.from(blob.content);
+    res.setHeader('Content-Type', doc.content_type || 'application/octet-stream');
+    res.setHeader('Content-Length', String(content.length));
+    res.setHeader('Content-Disposition', `attachment; filename="${downloadFilename(doc.path)}"`);
+    if (v.sha256) res.setHeader('X-Content-Sha256', v.sha256);
+    res.setHeader('X-Document-Version', String(version));
+    return res.send(content);
+  };
+
+  // Site membership administration (owner or NovaCloud admin).
+  app.get('/api/hybrid/nova-sites/:id/members', requireAuth, wrap(async (req, res) => {
+    if (!siteRoleAllows(await siteRoleFor(req, req.params.id), 'read')) {
+      return res.status(404).json({ error: 'Site not found' });
+    }
+    const r = await q('SELECT * FROM site_members WHERE site_id = $1 ORDER BY role, principal_type', [req.params.id]);
+    res.json(r.rows);
+  }));
+  app.post('/api/hybrid/nova-sites/:id/members', requireAuth, wrap(async (req, res) => {
+    if (!siteRoleAllows(await siteRoleFor(req, req.params.id), 'administer')) {
+      return res.status(403).json({ error: 'Site owner or administrator access required' });
+    }
+    const principalType = String(req.body?.principal_type || '');
+    const role = String(req.body?.role || 'member');
+    if (!['user', 'group'].includes(principalType) || !req.body?.principal_id
+        || !['owner', 'member', 'visitor'].includes(role)) {
+      return res.status(400).json({ error: 'principal_type (user|group), principal_id and role (owner|member|visitor) are required' });
+    }
+    const r = await q(
+      `INSERT INTO site_members (site_id, principal_type, principal_id, role) VALUES ($1, $2, $3, $4)
+       ON CONFLICT (site_id, principal_type, principal_id) DO UPDATE SET role = EXCLUDED.role RETURNING *`,
+      [req.params.id, principalType, req.body.principal_id, role]);
+    await audit(req, 'sites.member.upsert', req.params.id);
+    res.status(201).json(r.rows[0]);
+  }));
+  app.delete('/api/hybrid/nova-sites/:id/members', requireAuth, wrap(async (req, res) => {
+    if (!siteRoleAllows(await siteRoleFor(req, req.params.id), 'administer')) {
+      return res.status(403).json({ error: 'Site owner or administrator access required' });
+    }
+    await q('DELETE FROM site_members WHERE site_id = $1 AND principal_type = $2 AND principal_id = $3',
+      [req.params.id, String(req.body?.principal_type || ''), String(req.body?.principal_id || '')]);
+    res.status(204).end();
+  }));
+
+  app.get('/api/hybrid/site-libraries/:id/documents', requireAuth, wrap(async (req, res) => {
+    const library = await loadLibrary(req.params.id);
+    if (!library || !siteRoleAllows(await siteRoleFor(req, library.site_id), 'read')) {
+      return res.status(404).json({ error: 'Library not found' });
+    }
+    const includeDeleted = req.query.includeDeleted === 'true';
+    const r = await q(
+      `SELECT * FROM site_documents WHERE library_id = $1 ${includeDeleted ? '' : 'AND deleted_at IS NULL'}
+       ORDER BY path LIMIT 1000`, [req.params.id]);
+    res.json(r.rows);
+  }));
+
+  app.put('/api/hybrid/site-libraries/:id/documents', requireAuth, rawUpload, wrap(async (req, res) => {
+    const library = await loadLibrary(req.params.id);
+    if (!library) return res.status(404).json({ error: 'Library not found' });
+    if (!siteRoleAllows(await siteRoleFor(req, library.site_id), 'write')) {
+      return res.status(403).json({ error: 'Site member or owner access required to upload' });
+    }
+    const path = normalizeDocumentPath(req.query.path);
+    if (!path) return res.status(400).json({ error: 'A safe library-relative ?path= is required (no .., absolute paths or control characters)' });
+    const content: Buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    const result = await storeDocumentVersion({
+      library, path, content,
+      contentType: String(req.header('content-type') || 'application/octet-stream').split(';')[0],
+      actor: actorId(req), comment: req.query.comment ? String(req.query.comment) : null,
+    });
+    if ('error' in result) return res.status(result.status).json({ error: result.error });
+    await audit(req, 'sites.document.upload', result.document.id);
+    res.status(result.created ? 201 : 200).json({ ...result.document, version: result.version });
+  }));
+
+  app.get('/api/hybrid/site-documents/:id', requireAuth, wrap(async (req, res) => {
+    const doc = await loadDocument(req.params.id);
+    if (!doc || !siteRoleAllows(await siteRoleFor(req, doc.site_id), 'read')) {
+      return res.status(404).json({ error: 'Document not found' });
+    }
+    const versions = await q(
+      `SELECT version, author_user_id, comment, sha256, size_bytes, created_at
+         FROM site_document_versions WHERE document_id = $1 ORDER BY version DESC`, [doc.id]);
+    res.json({ ...doc, versions: versions.rows });
+  }));
+
+  app.get('/api/hybrid/site-documents/:id/download', requireAuth, wrap(async (req, res) => {
+    const doc = await loadDocument(req.params.id);
+    if (!doc || doc.deleted_at || !siteRoleAllows(await siteRoleFor(req, doc.site_id), 'read')) {
+      return res.status(404).json({ error: 'Document not found' });
+    }
+    await sendDocumentBytes(res, doc, req.query.version ? Number(req.query.version) : null);
+  }));
+
+  app.post('/api/hybrid/site-documents/:id/checkout', requireAuth, wrap(async (req, res) => {
+    const doc = await loadDocument(req.params.id);
+    if (!doc || doc.deleted_at) return res.status(404).json({ error: 'Document not found' });
+    if (!siteRoleAllows(await siteRoleFor(req, doc.site_id), 'write')) {
+      return res.status(403).json({ error: 'Site member or owner access required' });
+    }
+    if (doc.checked_out_by && doc.checked_out_by !== actorId(req)) {
+      return res.status(409).json({ error: 'Document is already checked out by another user' });
+    }
+    const r = await q(
+      `UPDATE site_documents SET checked_out_by = $2, checked_out_at = NOW(), updated_at = NOW()
+       WHERE id = $1 RETURNING *`, [doc.id, actorId(req)]);
+    await audit(req, 'sites.document.checkout', doc.id);
+    res.json(r.rows[0]);
+  }));
+
+  const releaseCheckout = async (req: Request, res: Response, discard: boolean) => {
+    const doc = await loadDocument(req.params.id);
+    if (!doc) return res.status(404).json({ error: 'Document not found' });
+    const isAdmin = (req as any).novaUser?.role === 'admin';
+    if (doc.checked_out_by && doc.checked_out_by !== actorId(req) && !isAdmin) {
+      return res.status(409).json({ error: 'Only the user who checked this document out (or an administrator) can release it' });
+    }
+    const r = await q(
+      `UPDATE site_documents SET checked_out_by = NULL, checked_out_at = NULL, updated_at = NOW()
+       WHERE id = $1 RETURNING *`, [doc.id]);
+    await audit(req, discard ? 'sites.document.discard-checkout' : 'sites.document.checkin', doc.id);
+    return res.json(r.rows[0]);
+  };
+  app.post('/api/hybrid/site-documents/:id/checkin', requireAuth, wrap((req, res) => releaseCheckout(req, res, false)));
+  app.post('/api/hybrid/site-documents/:id/discard-checkout', requireAuth, wrap((req, res) => releaseCheckout(req, res, true)));
+
+  app.post('/api/hybrid/site-documents/:id/restore-version', requireAuth, wrap(async (req, res) => {
+    const doc = await loadDocument(req.params.id);
+    if (!doc || doc.deleted_at) return res.status(404).json({ error: 'Document not found' });
+    if (!siteRoleAllows(await siteRoleFor(req, doc.site_id), 'write')) {
+      return res.status(403).json({ error: 'Site member or owner access required' });
+    }
+    const gate = evaluateDocumentWrite({
+      exists: true, checkoutRequired: Boolean(doc.checkout_required),
+      checkedOutBy: doc.checked_out_by || null, actorId: actorId(req),
+    });
+    if (!gate.ok) return res.status(409).json({ error: gate.reason });
+    const source = (await q(
+      'SELECT * FROM site_document_versions WHERE document_id = $1 AND version = $2',
+      [doc.id, Number(req.body?.version)])).rows[0];
+    if (!source?.blob_ref) return res.status(404).json({ error: 'That version has no stored content to restore' });
+    const updated = (await q(
+      `UPDATE site_documents SET current_version = current_version + 1, size_bytes = $2,
+         sha256 = $3, updated_at = NOW() WHERE id = $1 RETURNING *`,
+      [doc.id, source.size_bytes, source.sha256])).rows[0];
+    await q(
+      `INSERT INTO site_document_versions (document_id, version, author_user_id, comment, blob_ref, sha256, size_bytes)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [doc.id, updated.current_version, actorId(req),
+       `Restored from version ${source.version}`, source.blob_ref, source.sha256, source.size_bytes]);
+    await audit(req, 'sites.document.restore-version', doc.id);
+    res.json({ ...updated, restoredFromVersion: source.version });
+  }));
+
+  app.post('/api/hybrid/site-documents/:id/delete', requireAuth, wrap(async (req, res) => {
+    const doc = await loadDocument(req.params.id);
+    if (!doc || doc.deleted_at) return res.status(404).json({ error: 'Document not found' });
+    if (!siteRoleAllows(await siteRoleFor(req, doc.site_id), 'write')) {
+      return res.status(403).json({ error: 'Site member or owner access required' });
+    }
+    if (doc.checked_out_by && doc.checked_out_by !== actorId(req)) {
+      return res.status(409).json({ error: 'Document is checked out by another user' });
+    }
+    const r = await q(
+      `UPDATE site_documents SET deleted_at = NOW(), checked_out_by = NULL, checked_out_at = NULL,
+         updated_at = NOW() WHERE id = $1 RETURNING *`, [doc.id]);
+    await audit(req, 'sites.document.delete', doc.id);
+    res.json({ ...r.rows[0], note: 'Soft-deleted (recycle bin). Restore with POST /restore; content and versions are preserved.' });
+  }));
+
+  app.post('/api/hybrid/site-documents/:id/restore', requireAuth, wrap(async (req, res) => {
+    const doc = await loadDocument(req.params.id);
+    if (!doc) return res.status(404).json({ error: 'Document not found' });
+    if (!siteRoleAllows(await siteRoleFor(req, doc.site_id), 'write')) {
+      return res.status(403).json({ error: 'Site member or owner access required' });
+    }
+    const r = await q(
+      'UPDATE site_documents SET deleted_at = NULL, updated_at = NOW() WHERE id = $1 RETURNING *', [doc.id]);
+    await audit(req, 'sites.document.restore', doc.id);
+    res.json(r.rows[0]);
+  }));
+
+  // Sharing-link resolution (anonymous, token is the credential; only its
+  // hash is stored). Revoked/expired links answer 410, view links cannot edit.
+  app.delete('/api/hybrid/sharing-links/:id', requireAdmin, wrap(async (req, res) => {
+    const r = await q(
+      'UPDATE sharing_links SET revoked_at = NOW() WHERE id = $1 AND revoked_at IS NULL RETURNING id, revoked_at',
+      [req.params.id]);
+    if (!r.rows[0]) return res.status(404).json({ error: 'Active sharing link not found' });
+    await audit(req, 'sites.sharing-link.revoke', req.params.id);
+    res.json(r.rows[0]);
+  }));
+
+  const resolveSharingLink = async (token: string, need: 'view' | 'edit') => {
+    const link = (await q('SELECT * FROM sharing_links WHERE token_hash = $1', [sha256Hex(token)])).rows[0];
+    const verdict = evaluateSharingLink(
+      link ? { access: link.access, expiresAt: link.expires_at, revokedAt: link.revoked_at } : null, need);
+    return { link, verdict };
+  };
+  const touchSharingLink = (id: string) => q(
+    'UPDATE sharing_links SET access_count = access_count + 1, last_accessed_at = NOW() WHERE id = $1', [id])
+    .catch(() => undefined);
+
+  app.get('/api/shared/:token', wrap(async (req, res) => {
+    const { link, verdict } = await resolveSharingLink(req.params.token, 'view');
+    if (!verdict.ok) return res.status(verdict.status).json({ error: verdict.reason });
+    await touchSharingLink(link.id);
+    if (link.object_type === 'document') {
+      const doc = await loadDocument(link.object_id);
+      if (!doc || doc.deleted_at) return res.status(404).json({ error: 'Shared document no longer exists' });
+      return res.json({
+        objectType: 'document', access: link.access, expiresAt: link.expires_at,
+        document: { id: doc.id, path: doc.path, currentVersion: doc.current_version,
+          sizeBytes: Number(doc.size_bytes), sha256: doc.sha256, contentType: doc.content_type,
+          checkedOut: Boolean(doc.checked_out_by) },
+        downloadUrl: `/api/shared/${req.params.token}/download`,
+      });
+    }
+    const tables: Record<string, string> = { site: 'nova_sites', library: 'site_libraries', list: 'site_lists' };
+    const row = (await q(`SELECT id, name FROM ${tables[link.object_type]} WHERE id = $1`, [link.object_id])).rows[0];
+    if (!row) return res.status(404).json({ error: 'Shared object no longer exists' });
+    return res.json({ objectType: link.object_type, access: link.access, expiresAt: link.expires_at, object: row,
+      note: 'Download/edit through sharing links is supported for documents; sites/libraries/lists resolve to metadata.' });
+  }));
+
+  app.get('/api/shared/:token/download', wrap(async (req, res) => {
+    const { link, verdict } = await resolveSharingLink(req.params.token, 'view');
+    if (!verdict.ok) return res.status(verdict.status).json({ error: verdict.reason });
+    if (link.object_type !== 'document') return res.status(400).json({ error: 'Only document sharing links can be downloaded' });
+    const doc = await loadDocument(link.object_id);
+    if (!doc || doc.deleted_at) return res.status(404).json({ error: 'Shared document no longer exists' });
+    await touchSharingLink(link.id);
+    await sendDocumentBytes(res, doc, null);
+  }));
+
+  app.put('/api/shared/:token/content', rawUpload, wrap(async (req, res) => {
+    const { link, verdict } = await resolveSharingLink(req.params.token, 'edit');
+    if (!verdict.ok) return res.status(verdict.status).json({ error: verdict.reason });
+    if (link.object_type !== 'document') return res.status(400).json({ error: 'Only document sharing links can be edited' });
+    const doc = await loadDocument(link.object_id);
+    if (!doc || doc.deleted_at) return res.status(404).json({ error: 'Shared document no longer exists' });
+    const library = await loadLibrary(doc.library_id);
+    const content: Buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    const result = await storeDocumentVersion({
+      library, path: doc.path, content,
+      contentType: String(req.header('content-type') || doc.content_type || 'application/octet-stream').split(';')[0],
+      actor: null, comment: 'Edited via sharing link',
+    });
+    if ('error' in result) return res.status(result.status).json({ error: result.error });
+    await touchSharingLink(link.id);
+    res.json({ ...result.document, version: result.version });
+  }));
 
   // ---------------------------------------------------------- Generic CRUD
   app.get('/api/hybrid/:entity', requireAuth, wrap(async (req, res) => {

@@ -19,7 +19,7 @@ partial, and what is not built. The same states are served live by
 | MDT → Autopilot | Provisioning profiles (join type, OU, policies/packages, naming, locale, OOBE skips), device registrations (serial/hardware-hash, CSV/API/agent/manual), task sequences (typed steps; scripts must be hash-pinned; `apply_image` references ReForge gold images; `enroll_agent` rmm/mdm/horus), provisioning runs with per-step results, exact-match endpoint — unregistered devices are refused, never auto-provisioned | **Partial** — no zero-touch proof on real Windows hardware yet; macOS ADE / Android zero-touch need vendor programs + credentials |
 | WSUS → Nova Update | Update catalog populated **only** by agent scan reports (or explicit admin entry), device update states, approvals per collection/ring with deadlines + auto-approve rules, pilot→broad promotion gate from real failure rates, compliance + stale-device reporting | **Partial** — no WSUS protocol compatibility; catalog completeness depends on agent scan fidelity |
 | Exchange → NovaMail | Mail domains (DKIM selector, SPF/DMARC status), mailboxes (user/shared/room/equipment, quota, retention, legal hold, cloud/onprem/hybrid location), aliases, distribution lists | **Partial** — SMTP/IMAP/POP3/CalDAV/CardDAV protocol servers are **not built** (`GET /api/hybrid/mail/status` says so); ActiveSync/MAPI/EWS not claimed. Repo decision (new NovaMail repo vs in-NovaCloud) still Gustavo's |
-| SharePoint → Nova Sites | Sites (team/communication/project), members (user/group, owner/member/visitor), libraries (versioning, check-out), documents + versions, typed lists + items, hashed sharing links (view/edit, expiry) | **Partial** — no real-time coauthoring (needs a WOPI editor decision), no SharePoint API/SPFx compatibility, blob upload/sync client not in this slice. Product name still Gustavo's |
+| SharePoint → Nova Sites | Sites (team/communication/project), members (user/group, owner/member/visitor, enforced on every document operation), libraries with **real blob upload/download** (content-addressed sha256 dedup in PostgreSQL, 25 MiB default cap via `NOVA_SITES_MAX_UPLOAD_BYTES`), versioning (or in-place overwrite when off), check-out/check-in/discard with holder + checkout-required enforcement, version restore, soft-delete/recycle, typed lists + items, hashed sharing links that actually resolve (`GET /api/shared/:token`, download, edit-link content write; view links cannot edit; revoked/expired → 410; access counted) | **Partial** — no real-time coauthoring (needs a WOPI editor decision), no SharePoint API/SPFx compatibility, no sync client, blobs live in PostgreSQL (object-store/LightNas tiering later). Product name still Gustavo's |
 | File/OneDrive + Backup → LightNas | Backup targets (local/LightNas/S3/SMB/NFS/NovaCloud, immutable flag), backup jobs (share/VM/container/DB/mail/sites/SQL, schedule, retention, encryption, verify-after-backup), backup runs incl. `verified`/`restore-tested` states, LightNas stack registration + health probe + capability verification endpoint | **Unverified** — LightNas SMB shares, its own backup engine and Veeam interop are not proven until tested on a real LightNas; `GET /api/hybrid/lightnas/verify` reports only what LightNas itself reports. Veeam model is standard SMB/NFS/S3 repository targets; no native Veeam API claim |
 | SQL → Azure SQL | Managed SQL, PostgreSQL-first: real schema provisioning on the NovaCloud database, instance registry (tier/storage/HA mode/backup policy/firewall rules), live metrics (schema size, tables, connections) | **Partial** — single-node (no HA claim), no T-SQL/Azure SQL compatibility; MySQL/MariaDB return 501 not-built; SQL Server would need a licensed image supplied by the operator |
 | SIEM/EDR → Horus | Stack-service registry, first-party OIDC client registration (SSO with groups/roles claims), real health probe with stored detail | **Integration** — security data stays in Horus; NovaCloud shows no placeholder incidents/metrics |
@@ -50,11 +50,22 @@ recommended before commercial reliance.
   update-catalog, update-approvals, mail-domains, mailboxes, mail-aliases,
   distribution-lists, nova-sites, site-libraries, site-documents,
   site-lists, site-list-items, backup-targets, backup-jobs, backup-runs,
+  (site-documents is deliberately not generic CRUD — documents exist only
+  via real blob upload, never metadata-only rows),
   stack-services. Body fields are snake_case column names (whitelisted);
   `?tenantId=` scopes reads and cross-tenant reads return 404. Writes are
   admin-only; secret hashes are never returned; one-time secrets (OIDC
   client secret, API key, sharing token, sync enrollment code) are shown
   exactly once.
+- Sites data plane: `PUT /api/hybrid/site-libraries/:id/documents?path=`
+  (raw bytes), `GET .../documents`, `GET /api/hybrid/site-documents/:id`
+  (+versions), `GET .../:id/download?version=`, `POST .../:id/checkout|
+  checkin|discard-checkout|restore-version|delete|restore`,
+  `GET/POST/DELETE /api/hybrid/nova-sites/:id/members`,
+  `DELETE /api/hybrid/sharing-links/:id` (revoke), anonymous
+  `GET /api/shared/:token`, `GET /api/shared/:token/download`,
+  `PUT /api/shared/:token/content` (edit links only). Identity view has a
+  Sites libraries panel (upload/download/check-out/share/delete).
 - Specific endpoints: policy catalog/settings/RSoP, group members +
   effective members, device policy-results/inventory/update reports,
   collection recompute, device compliance, update compliance + ring gate,
@@ -71,7 +82,12 @@ recommended before commercial reliance.
 validation, RSoP precedence matrix, collection rules, compliance
 unknown-state, PKCE, RS256 JWT/JWK, claims mapping, sync
 idempotency/conflicts, ring gate, provisioning match, task-sequence
-validation and the terms gate. Schema + routes were additionally proven
+validation, sites path/checkout/sharing gates and the terms gate. The
+Sites data plane was proven against real PostgreSQL (PGlite WASM build,
+schema applied twice; 31 checks: membership enforcement, traversal
+rejection, checkout-required + holder blocking, version download/restore,
+blob dedup, sharing resolve/download/view-only/revoke/410, soft-delete/
+recycle, metadata-only fabrication refused). Schema + routes were additionally proven
 against real PostgreSQL (migration applied twice; full OIDC flow incl.
 code replay and refresh-reuse family revocation; sync enroll/push
 duplicate/conflict) during development.

@@ -41,6 +41,11 @@ export const IamView: React.FC<IamViewProps> = ({ themeMode = 'dark' }) => {
   const [tenantName, setTenantName] = useState('');
   const [tenantSlug, setTenantSlug] = useState('');
   const [hybridMessage, setHybridMessage] = useState('');
+  const [sites, setSites] = useState<any[]>([]);
+  const [libraries, setLibraries] = useState<any[]>([]);
+  const [documents, setDocuments] = useState<any[]>([]);
+  const [selectedLibrary, setSelectedLibrary] = useState('');
+  const [shareToken, setShareToken] = useState('');
 
   const load = async () => {
     setLoading(true);
@@ -70,7 +75,55 @@ export const IamView: React.FC<IamViewProps> = ({ themeMode = 'dark' }) => {
     }
   };
 
-  useEffect(() => { load(); loadHybrid(); }, []);
+  const loadSites = async (libraryId?: string) => {
+    try {
+      const [sitesRes, libsRes] = await Promise.all([
+        fetch('/api/hybrid/nova-sites'), fetch('/api/hybrid/site-libraries'),
+      ]);
+      if (sitesRes.ok) setSites(await sitesRes.json());
+      const libs = libsRes.ok ? await libsRes.json() : [];
+      setLibraries(libs);
+      const libId = libraryId || selectedLibrary || libs[0]?.id || '';
+      if (libId) {
+        setSelectedLibrary(libId);
+        const docsRes = await fetch(`/api/hybrid/site-libraries/${libId}/documents`);
+        setDocuments(docsRes.ok ? await docsRes.json() : []);
+      } else setDocuments([]);
+    } catch { /* Sites panel keeps its honest empty state. */ }
+  };
+
+  useEffect(() => { load(); loadHybrid(); loadSites(); }, []);
+
+  const uploadDocument = async (file: File) => {
+    if (!selectedLibrary) return;
+    const response = await fetch(
+      `/api/hybrid/site-libraries/${selectedLibrary}/documents?path=${encodeURIComponent(file.name)}`,
+      { method: 'PUT', headers: { 'Content-Type': file.type || 'application/octet-stream' }, body: file });
+    const body = await response.json().catch(() => ({}));
+    setHybridMessage(response.ok
+      ? `Uploaded ${body.path} as version ${body.version}.`
+      : body.error || 'Upload failed.');
+    loadSites(selectedLibrary);
+  };
+
+  const documentAction = async (id: string, action: string) => {
+    const response = await fetch(`/api/hybrid/site-documents/${id}/${action}`, { method: 'POST' });
+    const body = await response.json().catch(() => ({}));
+    setHybridMessage(response.ok ? `${action} done.` : body.error || `${action} failed.`);
+    loadSites(selectedLibrary);
+  };
+
+  const shareDocument = async (id: string) => {
+    const response = await fetch('/api/hybrid/sharing-links', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ object_type: 'document', object_id: id, access: 'view' }),
+    });
+    const body = await response.json().catch(() => ({}));
+    if (response.ok && body.token) {
+      setShareToken(`${window.location.origin}/api/shared/${body.token}`);
+      setHybridMessage('View-only sharing link created (shown once; only its hash is stored).');
+    } else setHybridMessage(body.error || 'Could not create sharing link.');
+  };
 
   const acceptTerms = async () => {
     const response = await fetch('/api/terms/accept', {
@@ -221,6 +274,52 @@ export const IamView: React.FC<IamViewProps> = ({ themeMode = 'dark' }) => {
             Create Tenant
           </button>
           {hybridMessage && <span className="text-xs">{hybridMessage}</span>}
+        </div>
+
+
+        <div>
+          <h3 className="text-xs font-bold uppercase tracking-wide text-slate-500 mb-2">Nova Sites Libraries</h3>
+          {libraries.length === 0 ? (
+            <p className={`text-xs ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
+              No site libraries yet ({sites.length} site{sites.length === 1 ? '' : 's'}). Create a site and
+              library via the API, then upload real documents here — versioning, check-out and
+              sharing links are enforced by the server. No coauthoring (WOPI) or sync client yet.
+            </p>
+          ) : (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <select value={selectedLibrary} onChange={(e) => loadSites(e.target.value)}
+                  className={`px-3 py-2 rounded-lg border bg-transparent text-xs ${isLight ? 'border-slate-300' : 'border-slate-700'}`}>
+                  {libraries.map((lib) => (
+                    <option key={lib.id} value={lib.id}>
+                      {lib.name}{lib.checkout_required ? ' (check-out required)' : ''}{lib.versioning ? '' : ' (no versioning)'}
+                    </option>
+                  ))}
+                </select>
+                <label className="px-3 py-2 rounded-lg bg-cyan-600 text-white text-xs font-semibold cursor-pointer">
+                  Upload Document
+                  <input type="file" className="hidden"
+                    onChange={(e) => { const f = e.target.files?.[0]; if (f) uploadDocument(f); e.target.value = ''; }} />
+                </label>
+              </div>
+              {documents.length === 0 ? (
+                <p className={`text-xs ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>This library is empty.</p>
+              ) : documents.map((doc) => (
+                <div key={doc.id} className="flex flex-wrap items-center gap-3 text-xs">
+                  <span className="font-semibold">{doc.path}</span>
+                  <span className="font-mono text-slate-500">v{doc.current_version} · {Number(doc.size_bytes)} bytes</span>
+                  {doc.checked_out_by && <span className="text-amber-500">checked out</span>}
+                  <a href={`/api/hybrid/site-documents/${doc.id}/download`} className="underline">Download</a>
+                  {doc.checked_out_by
+                    ? <button onClick={() => documentAction(doc.id, 'checkin')} className="px-2 py-1 rounded border text-[11px] font-semibold">Check In</button>
+                    : <button onClick={() => documentAction(doc.id, 'checkout')} className="px-2 py-1 rounded border text-[11px] font-semibold">Check Out</button>}
+                  <button onClick={() => shareDocument(doc.id)} className="px-2 py-1 rounded border text-[11px] font-semibold">Share (view)</button>
+                  <button onClick={() => documentAction(doc.id, 'delete')} className="px-2 py-1 rounded border text-[11px] font-semibold">Delete</button>
+                </div>
+              ))}
+              {shareToken && <p className="text-xs break-all font-mono">{shareToken}</p>}
+            </div>
+          )}
         </div>
 
         <div>

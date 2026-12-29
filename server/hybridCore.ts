@@ -619,3 +619,70 @@ export function validateTaskSequence(steps: unknown): string[] {
   });
   return errors;
 }
+
+// ---------------------------------------------------------------------------
+// Nova Sites document data plane (SharePoint-equivalent libraries)
+// ---------------------------------------------------------------------------
+
+/** Normalize a library-relative document path, or return null if unsafe. */
+export function normalizeDocumentPath(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const path = raw.trim().replace(/\\/g, '/');
+  if (!path || path.length > 1024 || path.startsWith('/') || /[\u0000-\u001f\u007f]/.test(path)) return null;
+  const parts = path.split('/').filter((p) => p !== '' && p !== '.');
+  if (!parts.length || parts.some((p) => p === '..')) return null;
+  return parts.join('/');
+}
+
+export type SiteRole = 'owner' | 'member' | 'visitor';
+export function siteRoleAllows(role: SiteRole | null, action: 'read' | 'write' | 'administer'): boolean {
+  if (!role) return false;
+  if (action === 'read') return true;
+  if (action === 'write') return role === 'owner' || role === 'member';
+  return role === 'owner';
+}
+
+export interface DocumentWriteState {
+  exists: boolean;
+  checkoutRequired: boolean;
+  checkedOutBy: string | null;
+  actorId: string | null; // null = anonymous sharing-link edit
+}
+/** Checkout gate: another holder always blocks; checkout-required libraries
+ *  require the actor to hold the checkout before overwriting. */
+export function evaluateDocumentWrite(s: DocumentWriteState): { ok: boolean; reason?: string } {
+  if (!s.exists) return { ok: true };
+  if (s.checkedOutBy && s.checkedOutBy !== s.actorId) {
+    return { ok: false, reason: 'Document is checked out by another user' };
+  }
+  if (s.checkoutRequired && s.checkedOutBy !== s.actorId) {
+    return { ok: false, reason: 'This library requires check-out before editing' };
+  }
+  return { ok: true };
+}
+
+export interface SharingLinkState {
+  access: 'view' | 'edit';
+  expiresAt: string | Date | null;
+  revokedAt: string | Date | null;
+}
+export function evaluateSharingLink(
+  link: SharingLinkState | null, need: 'view' | 'edit', now = new Date(),
+): { ok: boolean; status: number; reason?: string } {
+  if (!link) return { ok: false, status: 404, reason: 'Sharing link not found' };
+  if (link.revokedAt) return { ok: false, status: 410, reason: 'Sharing link has been revoked' };
+  if (link.expiresAt && new Date(link.expiresAt).getTime() <= now.getTime()) {
+    return { ok: false, status: 410, reason: 'Sharing link has expired' };
+  }
+  if (need === 'edit' && link.access !== 'edit') {
+    return { ok: false, status: 403, reason: 'Sharing link is view-only' };
+  }
+  return { ok: true, status: 200 };
+}
+
+/** Safe attachment filename from a document path (header-injection proof). */
+export function downloadFilename(path: string): string {
+  const base = path.split('/').pop() || 'document';
+  const clean = base.replace(/["\r\n\\]/g, '_').trim();
+  return clean || 'document';
+}
