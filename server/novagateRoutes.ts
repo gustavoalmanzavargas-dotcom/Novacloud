@@ -3,8 +3,9 @@
 // NovaGate is the identity authority inside NovaCloud (infrastructure
 // layer): SAML 2.0 IdP with enveloped assertion signing, an LDAP directory
 // server (simple bind/search/add/modify/delete over the real directory),
-// Kerberos principal registry (KDC wire protocol NOT built — status says
-// so), RSAT-style directory operations journaled for both-ways replication
+// Kerberos principal registry + KDC wire protocol (AS/TGS, opt-in port,
+// aes256 only — interop limits in the status API), RSAT-style directory
+// operations journaled for both-ways replication
 // between NovaCloud instances / on-prem sites, and the managed graph
 // database service that provisions Horus's graph instance.
 //
@@ -27,6 +28,7 @@ import {
   type BerNode, type DirectoryChange, type DirectoryEntityType, type DirectoryOp,
 } from './novagateCore';
 import { canAccessTenant, publicErrorMessage } from './authCore';
+import { startKdcServer, type KdcPrincipal, type KdcServerHandle, type KdcStore } from './kerberosKdc';
 
 type Handler = (req: Request, res: Response, next: NextFunction) => Promise<unknown> | unknown;
 
@@ -57,7 +59,7 @@ const INSTANCE_ID = process.env.NOVAGATE_INSTANCE_ID || 'novacloud-local';
 const LDAP_DUMMY_HASH = bcrypt.hashSync('novagate-timing-equalizer', 12);
 const HORIZON_VERSION = '0.1.0';
 
-export function registerNovaGateRoutes(app: Express, deps: NovaGateDeps): { ldap: LdapServerHandle } {
+export function registerNovaGateRoutes(app: Express, deps: NovaGateDeps): { ldap: LdapServerHandle; kdc: KdcServerHandle } {
   const { pool, requireAuth, requireAdmin } = deps;
   const q = (text: string, params?: unknown[]) => pool.query(text, params);
 
@@ -301,6 +303,44 @@ export function registerNovaGateRoutes(app: Express, deps: NovaGateDeps): { ldap
   // ---------------------------------------------------------------- status
   const ldap = startLdapServer({ q, recordChange, auditActor: 'ldap' });
 
+  // Kerberos KDC (AS/TGS wire protocol, opt-in NOVAGATE_KDC_PORT) over
+  // the principal registry: keys decrypt with the same at-rest scheme
+  // they were stored with; krbtgt/<REALM> is generated on first use.
+  const kdc: KdcServerHandle = { listening: false, port: null, close: () => undefined };
+  let kdcRealm = (process.env.NOVAGATE_REALM || process.env.NOVAGATE_DOMAIN || '').toUpperCase();
+  const principalFromRow = (row: any): KdcPrincipal => ({
+    principal: row.principal, realm: row.realm,
+    key: Buffer.from(decryptPrivateKey(row.key_encrypted), 'base64'),
+    kvno: row.kvno, enabled: row.enabled !== false,
+  });
+  const kdcStore: KdcStore = {
+    async getPrincipal(realm, principal) {
+      const r = await q(
+        'SELECT * FROM kerberos_principals WHERE realm = $1 AND principal = $2',
+        [realm, principal]).catch(() => ({ rows: [] }));
+      return r.rows[0] ? principalFromRow(r.rows[0]) : null;
+    },
+    async ensureKrbtgt(realm) {
+      const name = `krbtgt/${realm}`;
+      const existing = await this.getPrincipal(realm, name);
+      if (existing) return existing;
+      const key = crypto.randomBytes(32);
+      await q(
+        `INSERT INTO kerberos_principals (principal, realm, key_encrypted)
+         VALUES ($1, $2, $3) ON CONFLICT (realm, principal) DO NOTHING`,
+        [name, realm, encryptPrivateKey(key.toString('base64'))]);
+      const created = await this.getPrincipal(realm, name);
+      if (!created) throw new Error('krbtgt principal could not be provisioned');
+      return created;
+    },
+  };
+  if (process.env.NOVAGATE_KDC_PORT && process.env.NOVAGATE_KDC_PORT !== '0') {
+    directoryDomain().then((domain) => {
+      kdcRealm = kdcRealm || domain.toUpperCase();
+      Object.assign(kdc, startKdcServer(kdcStore, kdcRealm));
+    }).catch((error) => console.error('NovaGate KDC failed to start:', error?.message || error));
+  }
+
   app.get('/api/novagate/status', requireAuth, wrap(async (req, res) => {
     const [sps, peers, changes, principals, graphs, refresh] = await Promise.all([
       q('SELECT COUNT(*)::int AS n FROM saml_service_providers'),
@@ -330,8 +370,14 @@ export function registerNovaGateRoutes(app: Express, deps: NovaGateDeps): { ldap
           : 'Set NOVAGATE_LDAP_PORT (389 as root, or e.g. 3389) to enable. Plain LDAP only; use a private network or LDAPS proxy.',
       },
       kerberos: {
-        state: 'principal-registry-only', principals: principals.rows[0].n,
-        limit: 'RFC 3962 AES256 principal keys are derived and stored encrypted; the KDC wire protocol (AS/TGS) is NOT built, so Windows Kerberos logon against NovaGate does not work yet.',
+        state: kdc.listening ? 'kdc-listening' : 'kdc-not-enabled',
+        principals: principals.rows[0].n,
+        port: kdc.port,
+        realm: kdcRealm || null,
+        etype: 'aes256-cts-hmac-sha1-96 (18) only; PA-ENC-TIMESTAMP preauthentication required',
+        limit: kdc.listening
+          ? 'KDC answers AS-REQ/TGS-REQ (UDP+TCP) for registered principals; krbtgt key auto-provisioned encrypted at rest. No PAC/authorization data, cross-realm, FAST, PKINIT or ticket renewal. Interop is proven against NovaGate\'s own wire codec + RFC 3962 vectors — test a real MIT krb5/Windows client against this instance before production reliance.'
+          : 'Set NOVAGATE_KDC_PORT (88 as root, or e.g. 8888) to enable the KDC (AS/TGS, UDP+TCP). Principal keys are RFC 3962 AES256, stored encrypted.',
       },
       replication: {
         state: 'built', peers: peers.rows[0].n,
@@ -722,7 +768,7 @@ export function registerNovaGateRoutes(app: Express, deps: NovaGateDeps): { ldap
       [tenantId, principal.split('@')[0], realm, userId, encryptPrivateKey(key.toString('base64'))]);
     await audit(req, 'novagate.kerberos.principal.upsert', `${principal}@${realm}`);
     res.status(201).json({ ...inserted.rows[0], enctype: 'aes256-cts-hmac-sha1-96',
-      note: 'Key derived per RFC 3962 and stored encrypted. KDC wire protocol is not built yet; this principal cannot authenticate via Kerberos until it is.' });
+      note: 'Key derived per RFC 3962 and stored encrypted. With NOVAGATE_KDC_PORT set, this principal can authenticate through the NovaGate KDC (aes256, preauthentication required).' });
   }));
 
   app.get('/api/novagate/kerberos/principals', requireAuth, wrap(async (_req, res) => {
@@ -991,7 +1037,7 @@ export function registerNovaGateRoutes(app: Express, deps: NovaGateDeps): { ldap
     });
   }));
 
-  return { ldap };
+  return { ldap, kdc };
 }
 
 // ---------------------------------------------------------------------------

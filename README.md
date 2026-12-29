@@ -54,8 +54,10 @@ See [docs/HYBRID.md](docs/HYBRID.md).
 ## NovaGate identity + Nova Horizon
 
 NovaGate is the identity authority inside NovaCloud: SAML 2.0 IdP with
-assertion signing, LDAP directory server (opt-in), Kerberos principal
-registry (KDC protocol not built yet), RSAT-style journaled operations with
+assertion signing, LDAP directory server (opt-in), Kerberos KDC
+(AS/TGS wire protocol, opt-in port, aes256 + preauthentication; real
+krb5/Windows client interop still to prove on a deployed instance),
+RSAT-style journaled operations with
 both-ways replication between instances, and the managed graph database
 service that provisions Horus's graph instance. **Nova Horizon** (`/horizon`)
 is the separate suite entrance running on NovaCloud — one login, app tiles
