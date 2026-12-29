@@ -181,7 +181,7 @@ export function registerHybridRoutes(app: Express, deps: HybridDeps): void {
         { row: 'SCCM -> Configuration Manager', state: 'partial', detail: 'Collections/packages/deployments/inventory/baselines control plane; execution via NexusRMM/NovaMDM adapters when configured, results from agent reports only.' },
         { row: 'MDT -> Autopilot', state: 'partial', detail: 'Registrations/profiles/task sequences + exact-match provisioning; imaging via ReForge. No zero-touch real-device proof yet.' },
         { row: 'WSUS -> Nova Update', state: 'partial', detail: 'Catalog from agent reports only, approvals/rings/promotion gate, compliance reporting. No WSUS protocol compatibility.' },
-        { row: 'Exchange -> NovaMail', state: 'partial', detail: 'Domains/mailboxes/aliases/lists/quotas/legal-hold administration. SMTP/IMAP/POP3/CalDAV/CardDAV servers not built yet.' },
+        { row: 'Exchange -> NovaMail', state: 'partial', detail: 'Domains/mailboxes/aliases/lists/quotas/legal-hold administration + real SMTP receive/submission, IMAP mailbox access and MX relay queue (opt-in ports, plain text, no STARTTLS/DKIM yet). POP3/CalDAV/CardDAV not built.' },
         { row: 'SharePoint -> Nova Sites', state: 'partial', detail: 'Sites/members/libraries with real blob upload/download, versioning, check-out/check-in, restore, soft-delete and resolvable/revocable sharing links (membership-enforced). No real-time coauthoring (needs WOPI editor decision), no SPFx/API compatibility, no sync client yet.' },
         { row: 'File/OneDrive + Backup -> LightNas', state: 'unverified', detail: 'Backup targets/jobs/runs + stack registry/health. LightNas SMB shares, own backup engine and Veeam interop are unverified until tested on a real LightNas; standard SMB/NFS/S3 target model only.' },
         { row: 'SQL -> managed SQL', state: 'partial', detail: 'PostgreSQL-first: real instance/database schemas, real login roles scoped to their instance, validated firewall CIDRs with default-deny check, snapshot backups with restore-test/restore, metrics. Single-node (no HA), no T-SQL/Azure SQL compatibility; MySQL/MariaDB/SQL Server not provisioned; pg_hba/host firewall still govern direct network access.' },
@@ -693,14 +693,23 @@ export function registerHybridRoutes(app: Express, deps: HybridDeps): void {
       SELECT (SELECT COUNT(*)::int FROM mail_domains) AS domains,
              (SELECT COUNT(*)::int FROM mailboxes) AS mailboxes,
              (SELECT COUNT(*)::int FROM distribution_lists) AS lists`);
+    const messages = await q(
+      `SELECT (SELECT COUNT(*)::int FROM mail_messages) AS messages,
+              (SELECT COUNT(*)::int FROM mail_outbound_queue WHERE status = 'queued') AS queued`)
+      .catch(() => ({ rows: [{ messages: 0, queued: 0 }] }));
     res.json({
       ...counts.rows[0],
+      ...messages.rows[0],
       protocols: {
-        smtpReceive: 'not-built', smtpSubmission: 'not-built', imap: 'not-built',
+        smtpReceive: 'built-opt-in (NOVAMAIL_SMTP_PORT)',
+        smtpSubmission: 'built-opt-in (NOVAMAIL_SUBMISSION_PORT, AUTH + sender ownership)',
+        imap: 'built-opt-in (NOVAMAIL_IMAP_PORT)',
+        outboundRelay: 'built-opt-in (NOVAMAIL_RELAY=1, MX delivery from queue)',
         pop3: 'not-built', caldav: 'not-built', carddav: 'not-built',
         activesync: 'not-claimed', mapi: 'not-claimed', ews: 'not-claimed',
       },
-      note: 'NovaMail administration (domains/mailboxes/aliases/lists/quotas/legal hold) is real. Mail protocol servers are not built yet; no Exchange equivalence is claimed.',
+      statusUrl: '/api/novamail/status',
+      note: 'NovaMail administration (domains/mailboxes/aliases/lists/quotas/legal hold) and the SMTP/IMAP data plane are real; listeners are opt-in by env port and plain-text (no STARTTLS yet). Live listener state: GET /api/novamail/status. No Exchange equivalence is claimed.',
     });
   }));
 

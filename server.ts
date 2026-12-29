@@ -16,6 +16,7 @@ import net from 'net';
 import { novaAgentConfigured, novaAgentRequest, novaAgentUpload } from './server/novaAgentClient';
 import { registerHybridRoutes } from './server/hybridRoutes';
 import { registerNovaGateRoutes } from './server/novagateRoutes';
+import { registerNovaMailRoutes } from './server/novamail';
 import {
   cachedClusterSummary, cachedSessionUser, invalidateClusterCache,
   invalidateSessionUser, loginRateLimit, novaEngineStats, peekClusterSummary,
@@ -434,6 +435,13 @@ registerHybridRoutes(app, { pool, requireAuth, requireAdmin });
 // journaled ops + both-ways replication), managed graph service, and the
 // Nova Horizon suite entrance API. See server/novagateRoutes.ts.
 registerNovaGateRoutes(app, { pool, requireAuth, requireAdmin });
+
+// NovaMail protocol servers (SMTP receive/submission, IMAP, MX relay queue),
+// opt-in by NOVAMAIL_*_PORT env. See server/novamail.ts and docs/NOVAMAIL.md.
+registerNovaMailRoutes(app, {
+  pool, requireAuth, requireAdmin,
+  verifyPassword: (password, hash) => bcrypt.compare(password, hash),
+});
 
 app.post('/api/shell/exec', requireAdmin, async (req, res) => {
   const command = String(req.body?.command || '').trim();

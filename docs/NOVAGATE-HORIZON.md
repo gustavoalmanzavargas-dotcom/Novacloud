@@ -29,8 +29,9 @@ NovaGate is the Entra ID / AD DS / AD FS equivalent inside NovaCloud.
 
 VMs and containers are the existing Nova Agent data plane (KVM/QEMU VMs,
 container lifecycle) — NovaGate/Horizon surface them, they were not rebuilt.
-NovaMail SMTP/IMAP protocols, Sites WOPI/coauthoring and LightNas SMB/Veeam
-remain unverified/not built exactly as `docs/HYBRID.md` states; Horizon tiles
+NovaMail SMTP/IMAP are built (opt-in, `docs/NOVAMAIL.md`); Sites
+WOPI/coauthoring and LightNas SMB/Veeam remain unverified/not built exactly
+as `docs/HYBRID.md` states; Horizon tiles
 say "Not configured" rather than inventing status or counts.
 
 ## Nova Horizon portal
