@@ -205,3 +205,82 @@ test('sites: sharing links honor revocation, expiry and view-only access', () =>
   assert.equal(evaluateSharingLink({ access: 'view', expiresAt: '2027-01-01T00:00:00Z', revokedAt: null }, 'view', now).ok, true);
   assert.equal(evaluateSharingLink({ access: 'edit', expiresAt: null, revokedAt: null }, 'edit', now).ok, true);
 });
+
+import {
+  managedSqlBackupChecksum, parseIpAddress, sqlFirewallAllows,
+  sqlLoginRoleName, validateManagedSqlCreate, validateManagedSqlPatch,
+  validateSqlFirewallRules, validateSqlObjectName, validateSqlPrivileges,
+} from '../server/hybridCore.ts';
+
+test('managed SQL firewall: validated CIDRs, default deny, v4+v6 match', () => {
+  const rules = [
+    { name: 'office', cidr: '203.0.113.0/24' },
+    { name: 'v6-net', cidr: '2001:db8:abcd::/48' },
+    { name: 'single', cidr: '198.51.100.7/32' },
+  ];
+  assert.deepEqual(validateSqlFirewallRules(rules), []);
+  assert.equal(sqlFirewallAllows(rules, '203.0.113.55').allowed, true);
+  assert.equal(sqlFirewallAllows(rules, '203.0.113.55').matchedRule, 'office');
+  assert.equal(sqlFirewallAllows(rules, '203.0.114.55').allowed, false);
+  assert.equal(sqlFirewallAllows(rules, '2001:db8:abcd:1::9').allowed, true);
+  assert.equal(sqlFirewallAllows(rules, '2001:db8:abce::9').allowed, false);
+  assert.equal(sqlFirewallAllows(rules, '198.51.100.7').allowed, true);
+  assert.equal(sqlFirewallAllows(rules, '198.51.100.8').allowed, false);
+  // No rules = default deny, never open; garbage IP = deny.
+  assert.equal(sqlFirewallAllows([], '203.0.113.55').allowed, false);
+  assert.match(sqlFirewallAllows([], '203.0.113.55').reason, /default deny/);
+  assert.equal(sqlFirewallAllows(rules, 'not-an-ip').allowed, false);
+  assert.equal(sqlFirewallAllows(rules, '999.1.1.1').allowed, false);
+  // Validation rejects what used to be stored silently.
+  assert.match(validateSqlFirewallRules([{ name: 'x', cidr: '203.0.113.0/33' }])[0], /CIDR/);
+  assert.match(validateSqlFirewallRules([{ name: 'x', cidr: '203.0.113.0' }])[0], /CIDR/);
+  assert.match(validateSqlFirewallRules([{ name: 'x', cidr: '::1/129' }])[0], /CIDR/);
+  assert.match(validateSqlFirewallRules([{ name: '', cidr: '10.0.0.0/8' }])[0], /name/);
+  assert.match(validateSqlFirewallRules([
+    { name: 'dup', cidr: '10.0.0.0/8' }, { name: 'DUP', cidr: '10.1.0.0/16' },
+  ])[0], /duplicated/);
+  assert.match(validateSqlFirewallRules([{ name: 'x', cidr: '10.0.0.0/8', action: 'deny' }])[0], /unknown field/);
+  assert.match(validateSqlFirewallRules('10.0.0.0/8')[0], /array/);
+  assert.equal(parseIpAddress('::ffff:192.0.2.1')?.version, 6);
+  assert.equal(parseIpAddress('1::2::3'), null);
+  assert.equal(parseIpAddress('010.0.0.1'), null);
+});
+
+test('managed SQL create/patch validation: sizing, backup policy, names', () => {
+  assert.deepEqual(validateManagedSqlCreate({
+    name: 'app-db', storage_gb: 50, size_tier: 'small',
+    firewall_rules: [{ name: 'office', cidr: '203.0.113.0/24' }],
+    backup_policy: { snapshots: 'daily', retention_days: 30 },
+  }), []);
+  assert.match(validateManagedSqlCreate({ name: '' })[0], /name/);
+  assert.match(validateManagedSqlCreate({ name: 'x', storage_gb: -5 })[0], /storage_gb/);
+  assert.match(validateManagedSqlCreate({ name: 'x', storage_gb: 1.5 })[0], /storage_gb/);
+  assert.match(validateManagedSqlCreate({ name: 'x', storage_gb: 99999 })[0], /storage_gb/);
+  assert.match(validateManagedSqlCreate({ name: 'x', size_tier: 'huge' })[0], /size_tier/);
+  assert.match(validateManagedSqlCreate({ name: 'x', backup_policy: { snapshots: 'hourly' } })[0], /snapshots/);
+  assert.match(validateManagedSqlCreate({ name: 'x', backup_policy: { retention_days: 0 } })[0], /retention_days/);
+  assert.match(validateManagedSqlCreate({ name: 'x', backup_policy: { vault: 's3' } })[0], /unknown field/);
+
+  assert.deepEqual(validateManagedSqlPatch({ storage_gb: 100 }), []);
+  assert.match(validateManagedSqlPatch({})[0], /Nothing to update/);
+  assert.match(validateManagedSqlPatch({ name: 'rename' })[0], /Nothing to update/);
+  assert.match(validateManagedSqlPatch({ firewall_rules: [{ name: 'x', cidr: 'bad' }] })[0], /CIDR/);
+
+  assert.deepEqual(validateSqlObjectName('database', 'app_data2'), []);
+  assert.match(validateSqlObjectName('database', 'App-Data')[0], /lowercase/);
+  assert.match(validateSqlObjectName('login', '9lives')[0], /lowercase/);
+  assert.match(validateSqlObjectName('login', 'a'.repeat(32))[0], /lowercase/);
+  assert.deepEqual(validateSqlPrivileges(['connect', 'read']), []);
+  assert.match(validateSqlPrivileges(['superuser'])[0], /unknown privilege/);
+  assert.match(validateSqlPrivileges([])[0], /non-empty/);
+  assert.equal(sqlLoginRoleName('nova_sql_abc123', 'app'), 'nova_sql_abc123_u_app');
+});
+
+test('managed SQL backup checksum is order-independent and count-sensitive', () => {
+  const a = managedSqlBackupChecksum([{ name: 'users', rowCount: 3 }, { name: 'orders', rowCount: 10 }]);
+  const b = managedSqlBackupChecksum([{ name: 'orders', rowCount: 10 }, { name: 'users', rowCount: 3 }]);
+  const c = managedSqlBackupChecksum([{ name: 'users', rowCount: 4 }, { name: 'orders', rowCount: 10 }]);
+  assert.equal(a, b);
+  assert.notEqual(a, c);
+  assert.equal(managedSqlBackupChecksum([]), managedSqlBackupChecksum([]));
+});

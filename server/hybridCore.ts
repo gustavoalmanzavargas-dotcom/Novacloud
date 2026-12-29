@@ -686,3 +686,235 @@ export function downloadFilename(path: string): string {
   const clean = base.replace(/["\r\n\\]/g, '_').trim();
   return clean || 'document';
 }
+
+// ---------------------------------------------------------------------------
+// Managed SQL (PostgreSQL-first; no T-SQL/Azure SQL equivalence claim)
+// ---------------------------------------------------------------------------
+
+export interface SqlFirewallRule { name: string; cidr: string }
+
+function parseIpv4(ip: string): bigint | null {
+  const parts = ip.split('.');
+  if (parts.length !== 4) return null;
+  let value = 0n;
+  for (const part of parts) {
+    if (!/^(0|[1-9]\d{0,2})$/.test(part)) return null;
+    const n = Number(part);
+    if (n > 255) return null;
+    value = (value << 8n) | BigInt(n);
+  }
+  return value;
+}
+
+function parseIpv6(ip: string): bigint | null {
+  if (ip.includes('%')) return null; // zone ids are not firewall identities
+  let rest = ip;
+  // Embedded IPv4 tail, e.g. ::ffff:192.0.2.1
+  if (rest.includes('.')) {
+    const idx = rest.lastIndexOf(':');
+    if (idx < 0) return null;
+    const v4 = parseIpv4(rest.slice(idx + 1));
+    if (v4 === null) return null;
+    rest = `${rest.slice(0, idx + 1)}${Number((v4 >> 16n) & 0xffffn).toString(16)}:${Number(v4 & 0xffffn).toString(16)}`;
+  }
+  const halves = rest.split('::');
+  if (halves.length > 2) return null;
+  const parseGroups = (s: string): number[] | null => {
+    if (s === '') return [];
+    const groups: number[] = [];
+    for (const g of s.split(':')) {
+      if (!/^[0-9a-fA-F]{1,4}$/.test(g)) return null;
+      groups.push(parseInt(g, 16));
+    }
+    return groups;
+  };
+  const left = parseGroups(halves[0]);
+  const right = halves.length === 2 ? parseGroups(halves[1]) : [];
+  if (left === null || right === null) return null;
+  let groups: number[];
+  if (halves.length === 2) {
+    const missing = 8 - left.length - right.length;
+    if (missing < 1) return null;
+    groups = [...left, ...Array(missing).fill(0), ...right];
+  } else {
+    if (left.length !== 8) return null;
+    groups = left;
+  }
+  let value = 0n;
+  for (const g of groups) value = (value << 16n) | BigInt(g);
+  return value;
+}
+
+/** Parse an IPv4/IPv6 address to {version, value}, or null if invalid. */
+export function parseIpAddress(ip: unknown): { version: 4 | 6; value: bigint } | null {
+  if (typeof ip !== 'string') return null;
+  const trimmed = ip.trim();
+  if (trimmed.includes(':')) {
+    const value = parseIpv6(trimmed);
+    return value === null ? null : { version: 6, value };
+  }
+  const value = parseIpv4(trimmed);
+  return value === null ? null : { version: 4, value };
+}
+
+function parseCidr(cidr: unknown): { version: 4 | 6; network: bigint; prefix: number; bits: number } | null {
+  if (typeof cidr !== 'string') return null;
+  const parts = cidr.trim().split('/');
+  if (parts.length !== 2) return null;
+  const addr = parseIpAddress(parts[0]);
+  if (!addr || !/^(0|[1-9]\d{0,2})$/.test(parts[1])) return null;
+  const prefix = Number(parts[1]);
+  const bits = addr.version === 4 ? 32 : 128;
+  if (prefix > bits) return null;
+  const hostBits = BigInt(bits - prefix);
+  const network = hostBits === 0n ? addr.value : (addr.value >> hostBits) << hostBits;
+  return { version: addr.version, network, prefix, bits };
+}
+
+/** Firewall rules are allow-list CIDRs, Azure-SQL style. Anything else is
+ *  rejected at write time instead of being stored and silently ignored. */
+export function validateSqlFirewallRules(rules: unknown): string[] {
+  if (rules === undefined || rules === null) return [];
+  if (!Array.isArray(rules)) return ['firewall_rules must be an array of {name, cidr} rules'];
+  if (rules.length > 100) return ['firewall_rules is limited to 100 rules'];
+  const errors: string[] = [];
+  const names = new Set<string>();
+  rules.forEach((rule, i) => {
+    if (!rule || typeof rule !== 'object' || Array.isArray(rule)) {
+      errors.push(`firewall_rules[${i}] must be an object {name, cidr}`);
+      return;
+    }
+    const keys = Object.keys(rule as Record<string, unknown>);
+    const unknown = keys.filter((k) => k !== 'name' && k !== 'cidr');
+    if (unknown.length) errors.push(`firewall_rules[${i}] has unknown field(s): ${unknown.join(', ')}`);
+    const name = (rule as SqlFirewallRule).name;
+    if (typeof name !== 'string' || !name.trim() || name.trim().length > 64) {
+      errors.push(`firewall_rules[${i}].name must be 1-64 characters`);
+    } else if (names.has(name.trim().toLowerCase())) {
+      errors.push(`firewall_rules[${i}].name "${name.trim()}" is duplicated`);
+    } else {
+      names.add(name.trim().toLowerCase());
+    }
+    if (!parseCidr((rule as SqlFirewallRule).cidr)) {
+      errors.push(`firewall_rules[${i}].cidr must be a valid IPv4 or IPv6 CIDR (e.g. 203.0.113.0/24)`);
+    }
+  });
+  return errors;
+}
+
+export interface SqlFirewallDecision { allowed: boolean; matchedRule: string | null; reason: string }
+
+/** Default-deny decision: no rules means no external access, never open. */
+export function sqlFirewallAllows(rules: unknown, ip: unknown): SqlFirewallDecision {
+  const addr = parseIpAddress(ip);
+  if (!addr) return { allowed: false, matchedRule: null, reason: 'Invalid IP address' };
+  const list = Array.isArray(rules) ? rules : [];
+  if (!list.length) {
+    return { allowed: false, matchedRule: null, reason: 'No firewall rules configured (default deny)' };
+  }
+  for (const rule of list) {
+    const parsed = parseCidr((rule as SqlFirewallRule)?.cidr);
+    if (!parsed || parsed.version !== addr.version) continue;
+    const hostBits = BigInt(parsed.bits - parsed.prefix);
+    const network = hostBits === 0n ? addr.value : (addr.value >> hostBits) << hostBits;
+    if (network === parsed.network) {
+      const name = String((rule as SqlFirewallRule)?.name || '');
+      return { allowed: true, matchedRule: name || null, reason: `Allowed by rule "${name}"` };
+    }
+  }
+  return { allowed: false, matchedRule: null, reason: 'No firewall rule matches this address (default deny)' };
+}
+
+/** Backup policy is validated, not stored as free-form JSON. Scheduling is
+ *  manual/daily/weekly intent; the snapshot itself is taken on demand (or by
+ *  an operator scheduler calling the backup endpoint) — no fake schedule. */
+export function validateSqlBackupPolicy(policy: unknown): string[] {
+  if (policy === undefined || policy === null) return [];
+  if (typeof policy !== 'object' || Array.isArray(policy)) return ['backup_policy must be an object'];
+  const errors: string[] = [];
+  const p = policy as Record<string, unknown>;
+  const unknown = Object.keys(p).filter((k) => k !== 'snapshots' && k !== 'retention_days');
+  if (unknown.length) errors.push(`backup_policy has unknown field(s): ${unknown.join(', ')}`);
+  if (p.snapshots !== undefined && !['manual', 'daily', 'weekly'].includes(String(p.snapshots))) {
+    errors.push('backup_policy.snapshots must be manual, daily or weekly');
+  }
+  if (p.retention_days !== undefined
+    && (!Number.isInteger(p.retention_days) || Number(p.retention_days) < 1 || Number(p.retention_days) > 365)) {
+    errors.push('backup_policy.retention_days must be an integer between 1 and 365');
+  }
+  return errors;
+}
+
+export const MANAGED_SQL_SIZE_TIERS = ['single', 'small', 'medium', 'large'] as const;
+
+function validateSqlSizing(body: Record<string, unknown>, partial: boolean): string[] {
+  const errors: string[] = [];
+  if (!partial || body.storage_gb !== undefined) {
+    const storage = body.storage_gb === undefined ? 20 : body.storage_gb;
+    if (!Number.isInteger(storage) || Number(storage) < 1 || Number(storage) > 4096) {
+      errors.push('storage_gb must be an integer between 1 and 4096');
+    }
+  }
+  if (body.size_tier !== undefined && !(MANAGED_SQL_SIZE_TIERS as readonly string[]).includes(String(body.size_tier))) {
+    errors.push(`size_tier must be one of: ${MANAGED_SQL_SIZE_TIERS.join(', ')}`);
+  }
+  return errors;
+}
+
+export function validateManagedSqlCreate(body: Record<string, unknown>): string[] {
+  const errors: string[] = [];
+  const name = typeof body?.name === 'string' ? body.name.trim() : '';
+  if (!name || name.length > 128) errors.push('name is required (1-128 characters)');
+  errors.push(...validateSqlSizing(body || {}, false));
+  errors.push(...validateSqlFirewallRules(body?.firewall_rules));
+  errors.push(...validateSqlBackupPolicy(body?.backup_policy));
+  return errors;
+}
+
+export function validateManagedSqlPatch(body: Record<string, unknown>): string[] {
+  const patchable = ['storage_gb', 'size_tier', 'firewall_rules', 'backup_policy'];
+  if (!body || !patchable.some((k) => body[k] !== undefined)) {
+    return [`Nothing to update; patchable fields: ${patchable.join(', ')}`];
+  }
+  const errors = validateSqlSizing(body, true);
+  if (body.firewall_rules !== undefined) errors.push(...validateSqlFirewallRules(body.firewall_rules));
+  if (body.backup_policy !== undefined) errors.push(...validateSqlBackupPolicy(body.backup_policy));
+  return errors;
+}
+
+/** Database/login names become real PostgreSQL identifiers, so they are
+ *  restricted to a safe shape instead of being quoted-and-hoped. */
+export function validateSqlObjectName(kind: 'database' | 'login', name: unknown): string[] {
+  if (typeof name !== 'string' || !/^[a-z][a-z0-9_]{0,30}$/.test(name)) {
+    return [`${kind} name must start with a lowercase letter and contain only lowercase letters, digits and underscores (max 31 characters)`];
+  }
+  return [];
+}
+
+export const MANAGED_SQL_PRIVILEGES = ['connect', 'read', 'write'] as const;
+
+export function validateSqlPrivileges(privileges: unknown): string[] {
+  if (privileges === undefined) return [];
+  if (!Array.isArray(privileges) || !privileges.length) {
+    return [`privileges must be a non-empty array drawn from: ${MANAGED_SQL_PRIVILEGES.join(', ')}`];
+  }
+  const bad = privileges.filter((p) => !(MANAGED_SQL_PRIVILEGES as readonly string[]).includes(String(p)));
+  return bad.length ? [`unknown privilege(s): ${bad.join(', ')} (allowed: ${MANAGED_SQL_PRIVILEGES.join(', ')})`] : [];
+}
+
+/** Real PostgreSQL role name for a managed-SQL login, scoped to its instance
+ *  schema so logins on different instances can never collide or cross over. */
+export function sqlLoginRoleName(instanceSchema: string, username: string): string {
+  return `${instanceSchema}_u_${username}`.slice(0, 63);
+}
+
+/** Deterministic checksum over a backup's table inventory (name + row
+ *  count). It proves the snapshot/restore inventory matches; it is not a
+ *  row-content hash and is labelled as such by the HTTP layer. */
+export function managedSqlBackupChecksum(tables: Array<{ name: string; rowCount: number }>): string {
+  const canonical = [...tables]
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((t) => `${t.name}:${t.rowCount}`)
+    .join('\n');
+  return sha256Hex(canonical);
+}
