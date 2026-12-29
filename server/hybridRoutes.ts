@@ -29,6 +29,12 @@ import {
   type GroupMemberEdge, type PolicyLinkInput,
 } from './hybridCore';
 import { canAccessTenant, publicErrorMessage, tenantScope } from './authCore';
+import {
+  WOPI_EDITABLE_EXTENSIONS, buildCheckFileInfo, buildEditorUrl,
+  documentExtension, evaluateWopiLock, evaluateWopiPut, mintWopiToken,
+  parseWopiDiscovery, verifyWopiToken, wopiEditorConfig, wopiSigningKey,
+  wopiSupportsDocument,
+} from './wopiHost';
 
 type Handler = (req: Request, res: Response, next: NextFunction) => Promise<unknown> | unknown;
 
@@ -194,14 +200,14 @@ export function registerHybridRoutes(app: Express, deps: HybridDeps): void {
       counts: counts.rows[0],
       // Honest parity: control plane vs protocol/data plane, no equivalence claims.
       parity: [
-        { row: 'AD DS -> Entra ID (directory)', state: 'partial', detail: 'Tenants/domains/OUs/users/groups/devices/roles + UPN login, NovaGate LDAP server (simple bind/search/add/modify/delete, journaled), RSAT-style ops + both-ways replication journal, Kerberos principal registry (KDC protocol not built). No conditional-access depth or B2B yet.' },
+        { row: 'AD DS -> Entra ID (directory)', state: 'partial', detail: 'Tenants/domains/OUs/users/groups/devices/roles + UPN login, NovaGate LDAP server (simple bind/search/add/modify/delete, journaled), RSAT-style ops + both-ways replication journal, Kerberos KDC AS/TGS wire protocol built, opt-in port (real krb5/Windows interop still to prove). No conditional-access depth or B2B yet.' },
         { row: 'GPO -> Intune (policy)', state: 'partial', detail: 'Typed catalog, links, enforced/precedence, RSoP, agent result reporting. Apply depends on NexusRMM/NovaMDM/Nova agent reporting from real devices.' },
         { row: 'AD FS -> federation', state: 'partial', detail: 'OIDC provider (code+PKCE, refresh rotation/reuse detection, JWKS, claims mapping) + NovaGate SAML 2.0 IdP (enveloped XMLDSig RSA-SHA256 assertion signing, IdP metadata, SP registry ACS). Per-SP interop still to prove; AuthnRequest signatures not verified yet.' },
         { row: 'SCCM -> Configuration Manager', state: 'partial', detail: 'Collections/packages/deployments/inventory/baselines control plane; execution via NexusRMM/NovaMDM adapters when configured, results from agent reports only.' },
         { row: 'MDT -> Autopilot', state: 'partial', detail: 'Registrations/profiles/task sequences + exact-match provisioning; imaging via ReForge. No zero-touch real-device proof yet.' },
         { row: 'WSUS -> Nova Update', state: 'partial', detail: 'Catalog from agent reports only, approvals/rings/promotion gate, compliance reporting. No WSUS protocol compatibility.' },
-        { row: 'Exchange -> NovaMail', state: 'partial', detail: 'Domains/mailboxes/aliases/lists/quotas/legal-hold administration + real SMTP receive/submission, IMAP mailbox access and MX relay queue (opt-in ports, plain text, no STARTTLS/DKIM yet). POP3/CalDAV/CardDAV not built.' },
-        { row: 'SharePoint -> Nova Sites', state: 'partial', detail: 'Sites/members/libraries with real blob upload/download, versioning, check-out/check-in, restore, soft-delete and resolvable/revocable sharing links (membership-enforced). No real-time coauthoring (needs WOPI editor decision), no SPFx/API compatibility, no sync client yet.' },
+        { row: 'Exchange -> NovaMail', state: 'partial', detail: 'Domains/mailboxes/aliases/lists/quotas/legal-hold administration + real SMTP receive/submission, IMAP mailbox access and MX relay queue (opt-in ports, STARTTLS + DKIM signing when operator cert/key configured). POP3/CalDAV/CardDAV not built.' },
+        { row: 'SharePoint -> Nova Sites', state: 'partial', detail: 'Sites/members/libraries with real blob upload/download, versioning, check-out/check-in, restore, soft-delete and resolvable/revocable sharing links (membership-enforced). WOPI host built (CheckFileInfo/GetFile/PutFile/Lock over Sites blobs; co-editing needs an operator-configured Collabora/OnlyOffice editor, interop not yet proven on a deployed editor), no SPFx/API compatibility, no sync client yet.' },
         { row: 'File/OneDrive + Backup -> LightNas', state: 'unverified', detail: 'Backup targets/jobs/runs + stack registry/health. LightNas SMB shares, own backup engine and Veeam interop are unverified until tested on a real LightNas; standard SMB/NFS/S3 target model only.' },
         { row: 'SQL -> managed SQL', state: 'partial', detail: 'PostgreSQL-first: real instance/database schemas, real login roles scoped to their instance, validated firewall CIDRs with default-deny check, snapshot backups with restore-test/restore, metrics. Single-node (no HA), no T-SQL/Azure SQL compatibility; MySQL/MariaDB/SQL Server not provisioned; pg_hba/host firewall still govern direct network access.' },
         { row: 'SIEM/EDR -> Horus', state: 'integration', detail: 'Stack registry, first-party OIDC client registration, real health probe. Security data stays in Horus; nothing placeholder here.' },
@@ -728,7 +734,7 @@ export function registerHybridRoutes(app: Express, deps: HybridDeps): void {
         activesync: 'not-claimed', mapi: 'not-claimed', ews: 'not-claimed',
       },
       statusUrl: '/api/novamail/status',
-      note: 'NovaMail administration (domains/mailboxes/aliases/lists/quotas/legal hold) and the SMTP/IMAP data plane are real; listeners are opt-in by env port and plain-text (no STARTTLS yet). Live listener state: GET /api/novamail/status. No Exchange equivalence is claimed.',
+      note: 'NovaMail administration (domains/mailboxes/aliases/lists/quotas/legal hold) and the SMTP/IMAP data plane are real; listeners are opt-in by env port; STARTTLS/DKIM when operator cert/key configured (live state in the status API). Live listener state: GET /api/novamail/status. No Exchange equivalence is claimed.',
     });
   }));
 
@@ -1486,7 +1492,7 @@ export function registerHybridRoutes(app: Express, deps: HybridDeps): void {
   // versioning, check-out/check-in, restore, soft-delete/recycle and
   // resolvable sharing links. Membership (owner/member/visitor, direct or
   // via directory groups) is enforced; NovaCloud admins administer all sites.
-  // No WOPI coauthoring, SPFx/API compatibility or sync client is claimed.
+  // WOPI host below; no SPFx/API compatibility or sync client is claimed.
   const maxUploadBytes = Number(process.env.NOVA_SITES_MAX_UPLOAD_BYTES || 25 * 1024 * 1024);
   const rawUpload = express.raw({ type: () => true, limit: maxUploadBytes });
 
@@ -1825,6 +1831,239 @@ export function registerHybridRoutes(app: Express, deps: HybridDeps): void {
     if ('error' in result) return res.status(result.status).json({ error: result.error });
     await touchSharingLink(link.id);
     res.json({ ...result.document, version: result.version });
+  }));
+
+  // ------------------------------------------- Nova Sites WOPI host
+  // Real WOPI host for Nova Sites documents: an external editor
+  // (Collabora/OnlyOffice) opens the file where it lives via
+  // CheckFileInfo/GetFile/PutFile/Lock with a short-lived token minted
+  // for one signed-in user + one document (membership enforced at mint
+  // time, role baked into the token). PutFile writes a real new Sites
+  // version through storeDocumentVersion. No editor is bundled: without
+  // NOVA_WOPI_EDITOR_URL / NOVA_WOPI_DISCOVERY_URL, sessions report
+  // configured:false and invent no editor URL. See docs/WOPI.md.
+  const wopiKey = wopiSigningKey(process.env);
+  let wopiDiscoveryCache: { at: number; xml: string } | null = null;
+  q(`CREATE TABLE IF NOT EXISTS wopi_locks (
+       document_id UUID PRIMARY KEY REFERENCES site_documents(id) ON DELETE CASCADE,
+       lock_id TEXT NOT NULL, holder TEXT NOT NULL,
+       expires_at TIMESTAMPTZ NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`)
+    .catch(() => undefined);
+
+  const wopiPublicBase = (req: Request) =>
+    String(process.env.NOVA_PUBLIC_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
+
+  async function wopiEditorUrlFor(req: Request, docPath: string, wopiSrc: string): Promise<string | null> {
+    const cfg = wopiEditorConfig(process.env);
+    if (cfg.mode === 'template') return buildEditorUrl(cfg.template, wopiSrc);
+    if (cfg.mode === 'discovery') {
+      try {
+        if (!wopiDiscoveryCache || Date.now() - wopiDiscoveryCache.at > 10 * 60 * 1000) {
+          const res = await fetch(cfg.discoveryUrl, { signal: AbortSignal.timeout(5000) });
+          if (!res.ok) return null;
+          wopiDiscoveryCache = { at: Date.now(), xml: await res.text() };
+        }
+        const actionUrl = parseWopiDiscovery(wopiDiscoveryCache.xml, documentExtension(docPath));
+        return actionUrl ? buildEditorUrl(actionUrl, wopiSrc) : null;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  const loadWopiLock = async (documentId: string) => {
+    const row = (await q(
+      'SELECT lock_id, holder, expires_at FROM wopi_locks WHERE document_id = $1',
+      [documentId]).catch(() => ({ rows: [] as any[] }))).rows[0];
+    if (!row) return null;
+    return {
+      lockId: String(row.lock_id), holder: String(row.holder),
+      expiresAt: new Date(row.expires_at).getTime(),
+    };
+  };
+
+  const persistWopiLock = async (documentId: string, next: { lockId: string; holder: string; expiresAt: number } | null) => {
+    if (next === null) {
+      await q('DELETE FROM wopi_locks WHERE document_id = $1', [documentId]);
+    } else {
+      await q(
+        `INSERT INTO wopi_locks (document_id, lock_id, holder, expires_at, updated_at)
+         VALUES ($1, $2, $3, $4, NOW())
+         ON CONFLICT (document_id) DO UPDATE
+           SET lock_id = EXCLUDED.lock_id, holder = EXCLUDED.holder,
+               expires_at = EXCLUDED.expires_at, updated_at = NOW()`,
+        [documentId, next.lockId, next.holder, new Date(next.expiresAt).toISOString()]);
+    }
+  };
+
+  const wopiAudit = (actor: string, action: string, resource: string, req: Request) =>
+    q(`INSERT INTO activity_events (actor, action, resource, status, source_ip)
+       VALUES ($1, $2, $3, 'SUCCESS', $4)`, [actor, action, resource, req.ip || null])
+      .catch(() => undefined);
+
+  /** Authenticate a WOPI editor call. Sends the error itself. */
+  async function authWopi(req: Request, res: Response) {
+    const token = String(req.query.access_token
+      || String(req.header('authorization') || '').replace(/^Bearer\s+/i, ''));
+    const verdict = verifyWopiToken(wopiKey, token, req.params.id);
+    if (!verdict.ok) {
+      res.status(401).json({ error: verdict.reason });
+      return null;
+    }
+    const doc = await loadDocument(req.params.id);
+    if (!doc || doc.deleted_at) {
+      res.status(404).json({ error: 'Document not found' });
+      return null;
+    }
+    return { claims: verdict.claims, doc };
+  }
+
+  app.get('/api/hybrid/wopi/status', requireAuth, wrap(async (_req, res) => {
+    const cfg = wopiEditorConfig(process.env);
+    const locks = await q(
+      'SELECT COUNT(*)::int AS active FROM wopi_locks WHERE expires_at > NOW()')
+      .catch(() => ({ rows: [{ active: 0 }] }));
+    res.json({
+      host: 'built',
+      editorConfigured: cfg.configured,
+      editorMode: cfg.mode,
+      activeLocks: locks.rows[0].active,
+      supportedExtensions: [...WOPI_EDITABLE_EXTENSIONS].sort(),
+      note: cfg.configured
+        ? 'WOPI host is live for Nova Sites documents; the configured external editor does the co-editing. Interop is proven against the WOPI contract tests in this repo, not yet against a deployed Collabora/OnlyOffice on your instance.'
+        : 'WOPI host is built but no editor is configured: set NOVA_WOPI_EDITOR_URL (launch template) or NOVA_WOPI_DISCOVERY_URL (editor discovery XML) to enable co-editing. No editor is bundled or simulated.',
+    });
+  }));
+
+  app.post('/api/hybrid/site-documents/:id/wopi-session', requireAuth, wrap(async (req, res) => {
+    const doc = await loadDocument(req.params.id);
+    if (!doc || doc.deleted_at) return res.status(404).json({ error: 'Document not found' });
+    const role = await siteRoleFor(req, doc.site_id);
+    if (!siteRoleAllows(role, 'read')) return res.status(404).json({ error: 'Document not found' });
+    if (!wopiSupportsDocument(doc.path)) {
+      return res.status(415).json({
+        error: `WOPI editors cannot open .${documentExtension(doc.path) || '(no extension)'} files; download it instead.`,
+      });
+    }
+    const canWrite = siteRoleAllows(role, 'write');
+    const user = (req as any).novaUser || {};
+    const { token, expiresAt } = mintWopiToken(wopiKey, {
+      doc: doc.id, sub: actorId(req),
+      name: String(user.displayName || user.display_name || user.email || actorId(req)),
+      role: canWrite ? 'write' : 'read',
+    });
+    const wopiSrc = `${wopiPublicBase(req)}/wopi/files/${doc.id}`;
+    const editorUrl = await wopiEditorUrlFor(req, doc.path, wopiSrc);
+    await audit(req, 'sites.document.wopi-session', doc.id);
+    res.json({
+      configured: Boolean(editorUrl),
+      editorUrl,
+      wopiSrc,
+      accessToken: token,
+      accessTokenTtl: expiresAt,
+      canWrite,
+      note: editorUrl
+        ? 'Open editorUrl with access_token appended by the editor launch form (POST access_token), per WOPI.'
+        : 'No WOPI editor configured on this instance (NOVA_WOPI_EDITOR_URL / NOVA_WOPI_DISCOVERY_URL). The host endpoints are live; co-editing needs an external Collabora/OnlyOffice.',
+    });
+  }));
+
+  // CheckFileInfo
+  app.get('/wopi/files/:id', wrap(async (req, res) => {
+    const auth = await authWopi(req, res);
+    if (!auth) return;
+    const site = (await q('SELECT owner_user_id FROM nova_sites WHERE id = $1',
+      [auth.doc.site_id])).rows[0];
+    res.json(buildCheckFileInfo({
+      documentId: auth.doc.id, path: auth.doc.path,
+      sizeBytes: Number(auth.doc.size_bytes), version: auth.doc.current_version,
+      sha256Hex: auth.doc.sha256, updatedAt: auth.doc.updated_at,
+      ownerId: String(site?.owner_user_id || auth.claims.sub), claims: auth.claims,
+    }));
+  }));
+
+  // GetFile
+  app.get('/wopi/files/:id/contents', wrap(async (req, res) => {
+    const auth = await authWopi(req, res);
+    if (!auth) return;
+    const v = (await q(
+      'SELECT blob_ref FROM site_document_versions WHERE document_id = $1 AND version = $2',
+      [auth.doc.id, auth.doc.current_version])).rows[0];
+    const blob = v?.blob_ref
+      ? (await q('SELECT content FROM site_document_blobs WHERE sha256 = $1', [v.blob_ref])).rows[0]
+      : null;
+    if (!blob) return res.status(404).json({ error: 'No stored content for this document' });
+    const content: Buffer = Buffer.isBuffer(blob.content) ? blob.content : Buffer.from(blob.content);
+    res.setHeader('Content-Type', auth.doc.content_type || 'application/octet-stream');
+    res.setHeader('Content-Length', String(content.length));
+    res.setHeader('X-WOPI-ItemVersion', String(auth.doc.current_version));
+    return res.send(content);
+  }));
+
+  // PutFile
+  app.post('/wopi/files/:id/contents', rawUpload, wrap(async (req, res) => {
+    const auth = await authWopi(req, res);
+    if (!auth) return;
+    if (auth.claims.role !== 'write') {
+      return res.status(403).json({ error: 'This WOPI session is read-only' });
+    }
+    const gate = evaluateWopiPut({
+      current: await loadWopiLock(auth.doc.id),
+      lockId: String(req.header('x-wopi-lock') || ''),
+      sizeBytes: Number(auth.doc.size_bytes),
+    });
+    if (!gate.ok) {
+      res.setHeader('X-WOPI-Lock', gate.lockId);
+      res.setHeader('X-WOPI-LockFailureReason', gate.reason || 'Lock conflict');
+      return res.status(gate.status).json({ error: gate.reason });
+    }
+    const library = await loadLibrary(auth.doc.library_id);
+    const content: Buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    const result = await storeDocumentVersion({
+      library, path: auth.doc.path, content,
+      contentType: auth.doc.content_type || 'application/octet-stream',
+      actor: auth.claims.sub, comment: 'Edited via WOPI editor',
+    });
+    if ('error' in result) {
+      res.setHeader('X-WOPI-LockFailureReason', result.error);
+      return res.status(result.status).json({ error: result.error });
+    }
+    await wopiAudit(auth.claims.sub, 'sites.document.wopi-put', auth.doc.id, req);
+    res.setHeader('X-WOPI-ItemVersion', String(result.version));
+    return res.json({ LastModifiedTime: new Date().toISOString(), Version: String(result.version) });
+  }));
+
+  // Lock operations (X-WOPI-Override)
+  app.post('/wopi/files/:id', wrap(async (req, res) => {
+    const auth = await authWopi(req, res);
+    if (!auth) return;
+    const override = String(req.header('x-wopi-override') || '').toUpperCase();
+    if (override === 'PUT_RELATIVE') {
+      return res.status(501).json({ error: 'PutRelativeFile is not supported (UserCanNotWriteRelative)' });
+    }
+    if (!['LOCK', 'UNLOCK', 'REFRESH_LOCK', 'GET_LOCK'].includes(override)) {
+      return res.status(400).json({ error: `Unsupported X-WOPI-Override: ${override || '(missing)'}` });
+    }
+    if (override !== 'GET_LOCK' && auth.claims.role !== 'write') {
+      return res.status(403).json({ error: 'This WOPI session is read-only' });
+    }
+    const verdict = evaluateWopiLock({
+      current: await loadWopiLock(auth.doc.id),
+      op: override as 'LOCK' | 'UNLOCK' | 'REFRESH_LOCK' | 'GET_LOCK',
+      lockId: String(req.header('x-wopi-lock') || ''),
+      oldLockId: String(req.header('x-wopi-oldlock') || '') || undefined,
+      holder: auth.claims.sub,
+    });
+    if (verdict.ok && verdict.next !== undefined) {
+      await persistWopiLock(auth.doc.id, verdict.next);
+    }
+    res.setHeader('X-WOPI-Lock', verdict.lockId);
+    if (!verdict.ok) {
+      res.setHeader('X-WOPI-LockFailureReason', verdict.reason || 'Lock conflict');
+      return res.status(verdict.status).json({ error: verdict.reason });
+    }
+    return res.status(200).end();
   }));
 
   // ---------------------------------------------------------- Generic CRUD

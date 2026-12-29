@@ -1023,3 +1023,13 @@ CREATE INDEX IF NOT EXISTS auth_tokens_user_purpose_idx
 -- so two concurrent accepts could both insert. Partial index closes that.
 CREATE UNIQUE INDEX IF NOT EXISTS terms_acceptances_user_version_no_tenant_idx
   ON terms_acceptances(user_id, version) WHERE tenant_id IS NULL;
+
+-- Nova Sites WOPI host locks (external editor co-editing; 30-minute TTL,
+-- expired rows are treated as unlocked and overwritten on next LOCK).
+CREATE TABLE IF NOT EXISTS wopi_locks (
+  document_id UUID PRIMARY KEY REFERENCES site_documents(id) ON DELETE CASCADE,
+  lock_id TEXT NOT NULL,
+  holder TEXT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
