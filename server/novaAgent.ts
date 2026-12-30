@@ -3,14 +3,17 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import crypto from 'crypto';
-import { spawnSync } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import http from 'http';
 import https from 'https';
 import net from 'net';
 import {
-  allocateIp, cidrsOverlap, evaluateVolumeAttach, parseCidr, parseQmpReply,
-  qmpCapabilitiesLine, qmpCommandLine, renderNftables, validateContainerResize,
-  validateFirewallRule, validateVmResize, type FirewallRule,
+  allocateFloatingIp, allocateIp, cidrsOverlap, evaluateVolumeAttach,
+  normalizeMac, parseCidr, parseFloatingPool, parseQmpReply,
+  qmpCapabilitiesLine, qmpCommandLine, renderDnsmasqConfig,
+  renderFloatingNft, renderNftables, validateContainerResize,
+  validateDhcpConfig, validateFirewallRule, validateVmResize,
+  type DhcpConfig, type FirewallRule,
 } from './infraCore';
 
 type IpAllocation = {
@@ -18,7 +21,21 @@ type IpAllocation = {
   ownerType: 'vm' | 'container' | 'manual';
   ownerId: string;
   label: string;
+  mac?: string; // known MAC => DHCP reservation; absent => reservation only
   createdAt: string;
+};
+
+type FloatingIp = {
+  id: string;
+  address: string;
+  poolCidr: string;
+  label: string;
+  status: 'allocated' | 'associated';
+  networkId?: string;
+  fixedIp?: string;
+  applied?: { applied: boolean; detail: string; at: string };
+  createdAt: string;
+  updatedAt: string;
 };
 
 type NovaNetwork = {
@@ -32,6 +49,9 @@ type NovaNetwork = {
   allocations?: IpAllocation[];
   firewallRules?: FirewallRule[];
   firewallApplied?: { applied: boolean; detail: string; at: string };
+  dhcp?: DhcpConfig & {
+    applied?: { applied: boolean; detail: string; at: string; reservations: number; withoutMac: number };
+  };
   createdAt: string;
   updatedAt: string;
 };
@@ -127,11 +147,12 @@ const volumesDir = path.join(stateDir, 'volumes');
 const appsDir = path.join(stateDir, 'apps');
 const appSourcesDir = path.join(stateDir, 'app-sources');
 const containersDir = path.join(stateDir, 'containers');
+const floatingDir = path.join(stateDir, 'floating-ips');
 const containerRootsDir = path.join(stateDir, 'container-roots');
 const runDir = process.env.NOVA_AGENT_RUN_DIR || '/run/novacloud-agent';
 const defaultBridge = process.env.NOVA_AGENT_BRIDGE || 'novabr0';
 
-for (const dir of [stateDir, instancesDir, imagesDir, disksDir, networksDir, volumesDir, appsDir, appSourcesDir, containersDir, containerRootsDir, runDir]) fs.mkdirSync(dir, { recursive: true });
+for (const dir of [stateDir, instancesDir, imagesDir, disksDir, networksDir, volumesDir, appsDir, appSourcesDir, containersDir, floatingDir, containerRootsDir, runDir]) fs.mkdirSync(dir, { recursive: true });
 
 function requireToken(req: express.Request, res: express.Response, next: express.NextFunction) {
   if (!token || req.headers.authorization !== `Bearer ${token}`) {
@@ -551,6 +572,8 @@ function hostFacts() {
       acceleration: canUseKvm() ? 'kvm' : (commandExists('qemu-system-x86_64') ? 'tcg' : 'none'),
       userNetworking: commandExists('qemu-system-x86_64'),
       tapNetworking: canUseTapBridge(defaultBridge),
+      dhcpServer: commandExists('dnsmasq'),
+      floatingIpNat: commandExists('nft'),
       nftables: commandExists('nft'),
       iproute2: commandExists('ip'),
       bridge: defaultBridge,
@@ -609,32 +632,182 @@ function saveNetwork(network: NovaNetwork) {
   saveJson(networkFile(network.id), network);
 }
 
-function allocateForOwner(network: NovaNetwork, ownerType: IpAllocation['ownerType'], ownerId: string, label: string, requested?: string) {
+function allocateForOwner(network: NovaNetwork, ownerType: IpAllocation['ownerType'], ownerId: string, label: string, requested?: string, mac?: string) {
+  const cleanMac = mac ? normalizeMac(mac) : undefined;
   const existing = (network.allocations || []).find((item) => item.ownerId === ownerId && item.ownerType === ownerType);
-  if (existing && (!requested || existing.ip === requested)) return existing;
+  if (existing && (!requested || existing.ip === requested)) {
+    if (cleanMac && existing.mac !== cleanMac) {
+      existing.mac = cleanMac;
+      saveNetwork(network);
+      refreshDhcp(network);
+    }
+    return existing;
+  }
   if (existing) releaseAllocation(network, existing.ip);
   const ip = allocateIp(network.cidr, (network.allocations || []).map((item) => item.ip), requested);
-  const allocation: IpAllocation = { ip, ownerType, ownerId, label, createdAt: new Date().toISOString() };
+  const allocation: IpAllocation = { ip, ownerType, ownerId, label, mac: cleanMac, createdAt: new Date().toISOString() };
   network.allocations = [...(network.allocations || []), allocation];
   saveNetwork(network);
+  refreshDhcp(network);
   return allocation;
 }
 
 function releaseAllocation(network: NovaNetwork, ip: string) {
   const before = (network.allocations || []).length;
   network.allocations = (network.allocations || []).filter((item) => item.ip !== ip);
-  if (network.allocations.length !== before) saveNetwork(network);
+  if (network.allocations.length !== before) {
+    saveNetwork(network);
+    refreshDhcp(network);
+    disassociateFloatingForFixed(network.id, ip);
+  }
   return network.allocations.length !== before;
 }
 
 function releaseOwnerAllocations(ownerId: string) {
   for (const network of listJson<NovaNetwork>(networksDir)) {
     const allocations = network.allocations || [];
-    if (allocations.some((item) => item.ownerId === ownerId)) {
+    const released = allocations.filter((item) => item.ownerId === ownerId);
+    if (released.length) {
       network.allocations = allocations.filter((item) => item.ownerId !== ownerId);
       saveNetwork(network);
+      refreshDhcp(network);
+      for (const item of released) disassociateFloatingForFixed(network.id, item.ip);
     }
   }
+}
+
+// --- DHCP (dnsmasq) + floating IPs -----------------------------------------
+
+function dhcpPaths(network: NovaNetwork) {
+  return {
+    conf: path.join(stateDir, `dhcp-${network.id}.conf`),
+    leases: path.join(stateDir, `dhcp-${network.id}.leases`),
+    pid: path.join(runDir, `dhcp-${network.id}.pid`),
+  };
+}
+
+function stopDhcp(network: NovaNetwork) {
+  const { pid } = dhcpPaths(network);
+  try {
+    const value = Number(fs.readFileSync(pid, 'utf8').trim());
+    if (value > 1) process.kill(value, 'SIGTERM');
+  } catch { /* not running */ }
+  try { fs.unlinkSync(pid); } catch { /* already gone */ }
+}
+
+/** (Re)apply DHCP for a network. Honest applied:false when the bridge or
+ *  dnsmasq is missing — reservations are stored either way. */
+function refreshDhcp(network: NovaNetwork) {
+  if (!network.dhcp) return undefined;
+  const allocations = network.allocations || [];
+  const reservations = allocations
+    .filter((item) => item.mac)
+    .map((item) => ({ mac: item.mac as string, ip: item.ip, label: item.label }));
+  const withoutMac = allocations.length - reservations.length;
+  const at = new Date().toISOString();
+  const done = (applied: boolean, detail: string) => {
+    network.dhcp = { ...network.dhcp as DhcpConfig, applied: { applied, detail, at, reservations: reservations.length, withoutMac } };
+    saveNetwork(network);
+    return network.dhcp.applied;
+  };
+  if (!network.dhcp.enabled) {
+    stopDhcp(network);
+    return done(false, 'DHCP is disabled for this network; IPAM reservations are stored only.');
+  }
+  if (network.mode !== 'bridge' || network.bridge === 'user') {
+    return done(false, 'DHCP is stored but not serving: this network has no Linux bridge (QEMU user NAT mode).');
+  }
+  if (!commandExists('dnsmasq')) {
+    return done(false, 'DHCP is stored but not serving: dnsmasq is not installed on this host.');
+  }
+  const paths = dhcpPaths(network);
+  try {
+    fs.writeFileSync(paths.conf, renderDnsmasqConfig({
+      bridge: network.bridge, cidr: network.cidr, gateway: network.gateway,
+      config: network.dhcp, reservations, leaseFile: paths.leases,
+    }), { mode: 0o600 });
+  } catch (error) {
+    return done(false, `DHCP config rejected: ${error instanceof Error ? error.message : 'render failed'}`);
+  }
+  const check = spawnSync('dnsmasq', ['--test', '-C', paths.conf], { encoding: 'utf8', timeout: 15000 });
+  if (check.status !== 0) {
+    return done(false, `dnsmasq rejected the config: ${(check.stderr || check.stdout || 'check failed').trim()}`);
+  }
+  stopDhcp(network);
+  const child = spawn('dnsmasq', ['-C', paths.conf, `--pid-file=${paths.pid}`],
+    { detached: true, stdio: 'ignore' });
+  child.unref();
+  return done(true,
+    `dnsmasq serving ${reservations.length} reservation(s) on bridge ${network.bridge}`
+    + (withoutMac ? `; ${withoutMac} allocation(s) have no known MAC and get no DHCP lease.` : '.'));
+}
+
+function floatingFile(id: string) { return jsonFile(floatingDir, id); }
+function listFloating(): FloatingIp[] { return listJson<FloatingIp>(floatingDir); }
+function saveFloating(item: FloatingIp) {
+  item.updatedAt = new Date().toISOString();
+  saveJson(floatingFile(item.id), item);
+}
+
+/** Rewrite the nova_fip nft table from every associated mapping. */
+function applyFloating() {
+  const items = listFloating();
+  const mappings = items
+    .filter((item) => item.status === 'associated' && item.networkId && item.fixedIp)
+    .flatMap((item) => {
+      try {
+        const network = readNetwork(item.networkId as string);
+        return [{ floatingIp: item.address, fixedIp: item.fixedIp as string, bridge: network.bridge, id: item.id, mode: network.mode }];
+      } catch { return []; }
+    });
+  const at = new Date().toISOString();
+  const bridgeMappings = mappings.filter((m) => m.mode === 'bridge' && m.bridge !== 'user');
+  let applied = false;
+  let detail = 'Floating IP association stored but not enforced: no bridge-backed mapping.';
+  if (!commandExists('nft')) {
+    detail = 'Floating IP association stored but not enforced: nftables (nft) is not installed on this host.';
+  } else if (bridgeMappings.length) {
+    const rulesetPath = path.join(stateDir, 'nft-floating.nft');
+    fs.writeFileSync(rulesetPath, renderFloatingNft(bridgeMappings), { mode: 0o600 });
+    const check = spawnSync('nft', ['-c', '-f', rulesetPath], { encoding: 'utf8', timeout: 15000 });
+    if (check.status !== 0) {
+      detail = `nftables rejected the floating ruleset: ${(check.stderr || check.stdout || 'check failed').trim()}`;
+    } else {
+      spawnSync('nft', ['delete', 'table', 'inet', 'nova_fip'], { stdio: 'ignore' });
+      const load = spawnSync('nft', ['-f', rulesetPath], { encoding: 'utf8', timeout: 15000 });
+      if (load.status === 0) {
+        applied = true;
+        detail = `${bridgeMappings.length} floating mapping(s) enforced via nftables DNAT/SNAT. The pool must be routed to this host upstream.`;
+      } else {
+        detail = `nftables load failed: ${(load.stderr || load.stdout || 'load failed').trim()}`;
+      }
+    }
+  } else if (commandExists('nft')) {
+    spawnSync('nft', ['delete', 'table', 'inet', 'nova_fip'], { stdio: 'ignore' });
+    detail = 'No bridge-backed floating mappings; nova_fip table cleared.';
+  }
+  for (const item of items) {
+    if (item.status !== 'associated') continue;
+    const mine = bridgeMappings.some((m) => m.id === item.id);
+    item.applied = { applied: applied && mine, detail: mine ? detail : 'Association stored but not enforced: its network has no Linux bridge (QEMU user NAT mode).', at };
+    saveFloating(item);
+  }
+  return { applied, detail, at };
+}
+
+function disassociateFloatingForFixed(networkId: string, fixedIp: string) {
+  let changed = false;
+  for (const item of listFloating()) {
+    if (item.status === 'associated' && item.networkId === networkId && item.fixedIp === fixedIp) {
+      item.status = 'allocated';
+      item.networkId = undefined;
+      item.fixedIp = undefined;
+      item.applied = undefined;
+      saveFloating(item);
+      changed = true;
+    }
+  }
+  if (changed) applyFloating();
 }
 
 function applyFirewall(network: NovaNetwork) {
@@ -703,11 +876,12 @@ app.post('/v1/instances', (req, res) => {
 
     const id = crypto.randomUUID();
     createdId = id;
+    const mac = '52:54:00:' + crypto.randomBytes(3).toString('hex').match(/.{2}/g)!.join(':');
     let ipAddress: string | undefined;
     if (networkId) {
       const network = readNetwork(networkId);
       bridge = network.bridge;
-      ipAddress = allocateForOwner(network, 'vm', id, name, requestedIp).ip;
+      ipAddress = allocateForOwner(network, 'vm', id, name, requestedIp, mac).ip;
     }
     const diskPath = path.join(disksDir, `${id}.qcow2`);
     const imagePath = imageId ? path.join(imagesDir, safeFilename(imageId)) : undefined;
@@ -742,7 +916,7 @@ app.post('/v1/instances', (req, res) => {
       vncPort,
       bridge: resolvedBridge,
       tap: `nv${id.replace(/-/g, '').slice(0, 10)}`,
-      mac: '52:54:00:' + crypto.randomBytes(3).toString('hex').match(/.{2}/g)!.join(':'),
+      mac,
       pidFile: path.join(runDir, `${id}.pid`),
       qmpSocket: path.join(runDir, `${id}.qmp`),
       networkMode: resolvedBridge === 'user' ? 'user' : 'bridge',
@@ -1196,8 +1370,9 @@ app.post('/v1/networks/:id/allocations', (req, res) => {
     const ownerId = String(req.body?.ownerId || crypto.randomUUID()).trim();
     const label = String(req.body?.label || '').trim().slice(0, 80);
     const requested = String(req.body?.ip || '').trim() || undefined;
+    const mac = String(req.body?.mac || '').trim() || undefined;
     const allocation = allocateForOwner(
-      network, ownerType as IpAllocation['ownerType'], ownerId, label, requested);
+      network, ownerType as IpAllocation['ownerType'], ownerId, label, requested, mac);
     res.status(201).json({ networkId: network.id, cidr: network.cidr, ...allocation });
   } catch (error) {
     res.status(409).json({ error: error instanceof Error ? error.message : 'IP allocation failed' });
@@ -1235,6 +1410,91 @@ app.put('/v1/networks/:id/firewall', (req, res) => {
     });
   } catch (error) {
     res.status(400).json({ error: error instanceof Error ? error.message : 'Firewall update failed' });
+  }
+});
+
+app.put('/v1/networks/:id/dhcp', (req, res) => {
+  try {
+    const network = readNetwork(req.params.id);
+    network.dhcp = { ...validateDhcpConfig(req.body || {}, network.dhcp) };
+    saveNetwork(network);
+    const applied = refreshDhcp(network);
+    res.json({ networkId: network.id, bridge: network.bridge, mode: network.mode, dhcp: network.dhcp, dhcpApplied: applied });
+  } catch (error) {
+    res.status(400).json({ error: error instanceof Error ? error.message : 'DHCP update failed' });
+  }
+});
+
+app.get('/v1/floating-ips', (_req, res) => res.json(listFloating()));
+
+app.post('/v1/floating-ips', (req, res) => {
+  try {
+    const pool = parseFloatingPool(String(req.body?.poolCidr || ''));
+    const requested = String(req.body?.ip || '').trim() || undefined;
+    const address = allocateFloatingIp(pool.cidr, listFloating().map((item) => item.address), requested);
+    const item: FloatingIp = {
+      id: crypto.randomUUID(), address, poolCidr: pool.cidr,
+      label: String(req.body?.label || '').trim().slice(0, 80),
+      status: 'allocated',
+      createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+    };
+    saveFloating(item);
+    res.status(201).json(item);
+  } catch (error) {
+    res.status(409).json({ error: error instanceof Error ? error.message : 'Floating IP allocation failed' });
+  }
+});
+
+app.post('/v1/floating-ips/:id/associate', (req, res) => {
+  try {
+    const item = readJson<FloatingIp>(floatingFile(req.params.id));
+    const network = readNetwork(String(req.body?.networkId || ''));
+    const fixedIp = String(req.body?.fixedIp || '').trim();
+    if (!(network.allocations || []).some((alloc) => alloc.ip === fixedIp)) {
+      return res.status(409).json({ error: `${fixedIp} is not an allocated address in network ${network.name}; allocate it first` });
+    }
+    const clash = listFloating().find((other) => other.id !== item.id
+      && other.status === 'associated' && other.networkId === network.id && other.fixedIp === fixedIp);
+    if (clash) {
+      return res.status(409).json({ error: `${fixedIp} already has floating IP ${clash.address}; disassociate it first` });
+    }
+    item.status = 'associated';
+    item.networkId = network.id;
+    item.fixedIp = fixedIp;
+    saveFloating(item);
+    applyFloating();
+    res.json(readJson<FloatingIp>(floatingFile(item.id)));
+  } catch (error) {
+    res.status(409).json({ error: error instanceof Error ? error.message : 'Floating IP association failed' });
+  }
+});
+
+app.post('/v1/floating-ips/:id/disassociate', (req, res) => {
+  try {
+    const item = readJson<FloatingIp>(floatingFile(req.params.id));
+    item.status = 'allocated';
+    item.networkId = undefined;
+    item.fixedIp = undefined;
+    item.applied = undefined;
+    saveFloating(item);
+    applyFloating();
+    res.json(item);
+  } catch (error) {
+    res.status(404).json({ error: error instanceof Error ? error.message : 'Floating IP not found' });
+  }
+});
+
+app.delete('/v1/floating-ips/:id', (req, res) => {
+  try {
+    const target = floatingFile(req.params.id);
+    const item = readJson<FloatingIp>(target);
+    if (item.status === 'associated') {
+      return res.status(409).json({ error: 'Disassociate the floating IP before releasing it' });
+    }
+    fs.unlinkSync(target);
+    res.status(204).end();
+  } catch (error) {
+    res.status(404).json({ error: error instanceof Error ? error.message : 'Floating IP not found' });
   }
 });
 
@@ -1304,6 +1564,10 @@ app.delete('/v1/networks/:id', (req, res) => {
     if ((network.allocations || []).length) {
       return res.status(409).json({ error: 'Network still has IP allocations; release them before deleting it' });
     }
+    if (listFloating().some((item) => item.status === 'associated' && item.networkId === network.id)) {
+      return res.status(409).json({ error: 'Network still has associated floating IPs; disassociate them before deleting it' });
+    }
+    stopDhcp(network);
     if (commandExists('nft') && network.bridge !== 'user') {
       spawnSync('nft', ['delete', 'table', 'inet', `nova_fw_${network.bridge.replace(/[^A-Za-z0-9_]/g, '_')}`], { stdio: 'ignore' });
     }

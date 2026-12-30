@@ -22,10 +22,9 @@ this console.
   deleted.
 - VM and container creation accept `networkId` (+ optional `ipAddress`)
   and allocate automatically; deleting the VM/container releases the
-  address. The allocation is a reservation record: guests still need
-  DHCP or static configuration inside the guest to use the address —
-  Nova does not run a DHCP server yet, and says so here rather than
-  pretending the address is live in the guest.
+  address. With DHCP enabled (below) a VM guest gets its reserved
+  address automatically; otherwise the allocation is a reservation
+  record and the guest needs static configuration inside the guest.
 - Per-network firewall (security group):
   `PUT /api/networking/vpcs/:id/firewall` with `{rules: [...]}` — each
   rule is `{direction: ingress|egress, protocol: tcp|udp|icmp|any,
@@ -36,6 +35,31 @@ this console.
   When the network has no bridge (QEMU user NAT) or `nft` is missing,
   rules are stored and the response says `applied: false` with the
   reason — never a silent success.
+
+## DHCP + floating IPs
+
+- `PUT /api/networking/vpcs/:id/dhcp` with
+  `{enabled, leaseSeconds, dnsServers}` serves the network's IPAM
+  reservations via dnsmasq on the tenant bridge: static-only
+  (`dhcp-range=<network>,static,…`, no dynamic pool fighting IPAM),
+  `dhcp-host` per allocation with a known MAC (VMs record their MAC at
+  creation; manual allocations may pass `mac`), router = gateway,
+  optional DNS servers. Allocation changes re-render and restart
+  dnsmasq. Allocations without a MAC (containers today) are counted in
+  `dhcp.applied.withoutMac` and get no lease — never invented. No
+  bridge (QEMU user NAT) or no dnsmasq on the host ⇒ stored with
+  `applied: false` and the reason.
+- Floating IPs: `POST /api/networking/floating-ips`
+  (`{poolCidr, ip?, label}`) allocates from an operator-declared public
+  pool (CIDR or single address); `POST …/:id/associate`
+  (`{networkId, fixedIp}`) binds it to an allocated fixed address and
+  renders nftables DNAT (inbound) + SNAT (outbound) in table
+  `nova_fip`; `…/disassociate` unbinds, `DELETE …/:id` releases
+  (disassociate first). Releasing the fixed allocation or deleting its
+  VM/container disassociates automatically. Enforcement needs a real
+  bridge + nftables, and the pool must actually be routed to this host
+  by the upstream — Nova reports `applied: false` honestly instead of
+  pretending public routing exists.
 
 ## VMs: resize, volumes, graceful power
 
@@ -79,11 +103,13 @@ no console access.
 ## Honest limits
 
 - Single compute host model: no live migration, no multi-host
-  scheduling, no hot-plug, no live resize, no DHCP server, no floating
-  IPs, no load balancer yet.
+  scheduling, no hot-plug, no live resize, no load balancer yet.
+  DHCP/floating IPs are single-host (dnsmasq + nftables on the agent
+  host); floating pools need upstream routing to that host.
 - Firewall enforcement needs a real bridge + nftables on the host and
   root-equivalent agent privileges; user-NAT networks store rules only.
-- Real-host proof (KVM guest powerdown, nft enforcement, nspawn bridge)
+- Real-host proof (KVM guest powerdown, nft enforcement, dnsmasq lease
+  to a real guest, floating-IP reachability, nspawn bridge)
   still needs Gustavo's container/host test; the pure logic
   (`server/infraCore.ts`) is unit-tested, the host primitives are not
   claimed proven from CI alone.

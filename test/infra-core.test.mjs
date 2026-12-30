@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  allocateIp, cidrsOverlap, evaluateVolumeAttach, ipInCidr, parseCidr,
-  parseQmpReply, qmpCommandLine, renderNftables, validateContainerResize,
-  validateFirewallRule, validateVmResize,
+  allocateFloatingIp, allocateIp, cidrsOverlap, evaluateVolumeAttach,
+  ipInCidr, normalizeMac, parseCidr, parseFloatingPool, parseQmpReply,
+  qmpCommandLine, renderDnsmasqConfig, renderFloatingNft, renderNftables,
+  validateContainerResize, validateDhcpConfig, validateFirewallRule,
+  validateVmResize,
 } from '../server/infraCore.ts';
 
 test('cidr: parse/normalize/gateway/bounds', () => {
@@ -106,4 +108,58 @@ test('qmp framing: greeting/events skipped, reply + error parsed', () => {
   const err = parseQmpReply('{"error":{"class":"GenericError","desc":"nope"}}\n');
   assert.deepEqual([err.done, err.ok, err.error], [true, false, 'nope']);
   assert.equal(parseQmpReply('{"return":{}').done, false); // partial line held
+});
+
+test('dhcp: config validation + mac normalization', () => {
+  assert.equal(normalizeMac('52-54-00-AA-BB-CC'), '52:54:00:aa:bb:cc');
+  assert.throws(() => normalizeMac('not-a-mac'), /Invalid MAC/);
+  assert.throws(() => normalizeMac('ff:ff:ff:ff:ff:ff'), /Invalid MAC/);
+  const cfg = validateDhcpConfig({ enabled: true, dnsServers: ['1.1.1.1', '1.1.1.1'] });
+  assert.deepEqual(cfg, { enabled: true, leaseSeconds: 86400, dnsServers: ['1.1.1.1'] });
+  assert.throws(() => validateDhcpConfig({ leaseSeconds: 60 }), /lease/);
+  assert.throws(() => validateDhcpConfig({ dnsServers: ['999.1.1.1'] }), /Invalid IPv4/);
+});
+
+test('dhcp: dnsmasq render is static-reservation only', () => {
+  const text = renderDnsmasqConfig({
+    bridge: 'nvb0123456789', cidr: '10.200.20.0/24', gateway: '10.200.20.1',
+    config: { enabled: true, leaseSeconds: 3600, dnsServers: ['10.200.20.1'] },
+    reservations: [{ mac: '52:54:00:aa:bb:cc', ip: '10.200.20.2', label: 'Web VM!' }],
+    leaseFile: '/var/lib/novacloud-agent/dhcp-x.leases',
+  });
+  assert.match(text, /interface=nvb0123456789/);
+  assert.match(text, /dhcp-range=10\.200\.20\.0,static,255\.255\.255\.0,3600s/);
+  assert.match(text, /dhcp-option=option:router,10\.200\.20\.1/);
+  assert.match(text, /dhcp-host=52:54:00:aa:bb:cc,10\.200\.20\.2,web-vm,3600s/);
+  assert.doesNotMatch(text, /dhcp-range=10\.200\.20\.2,/); // no dynamic pool
+  assert.throws(() => renderDnsmasqConfig({
+    bridge: 'nvb0', cidr: '10.200.20.0/24', gateway: '10.200.20.1',
+    config: { enabled: true, leaseSeconds: 3600, dnsServers: [] },
+    reservations: [{ mac: '52:54:00:aa:bb:cc', ip: '10.200.21.2', label: 'x' }],
+    leaseFile: '/tmp/x.leases',
+  }), /outside/);
+});
+
+test('floating: pool parse + allocation', () => {
+  assert.deepEqual(parseFloatingPool('203.0.113.16/28'),
+    { cidr: '203.0.113.16/28', first: '203.0.113.17', last: '203.0.113.30', count: 14 });
+  assert.deepEqual(parseFloatingPool('203.0.113.9'),
+    { cidr: '203.0.113.9/32', first: '203.0.113.9', last: '203.0.113.9', count: 1 });
+  assert.equal(allocateFloatingIp('203.0.113.16/28', ['203.0.113.17']), '203.0.113.18');
+  assert.equal(allocateFloatingIp('203.0.113.16/28', [], '203.0.113.20'), '203.0.113.20');
+  assert.throws(() => allocateFloatingIp('203.0.113.16/28', [], '203.0.113.16'), /not in floating pool/);
+  assert.throws(() => allocateFloatingIp('203.0.113.9', ['203.0.113.9']), /No free floating/);
+  assert.throws(() => parseFloatingPool('pool'), /pool must be/);
+});
+
+test('floating: nft DNAT/SNAT rendering', () => {
+  const text = renderFloatingNft([
+    { floatingIp: '203.0.113.17', fixedIp: '10.200.20.2', bridge: 'nvb0123456789' },
+  ]);
+  assert.match(text, /table inet nova_fip/);
+  assert.match(text, /ip daddr 203\.0\.113\.17 dnat ip to 10\.200\.20\.2/);
+  assert.match(text, /oifname != "nvb0123456789" ip saddr 10\.200\.20\.2 snat ip to 203\.0\.113\.17/);
+  assert.throws(() => renderFloatingNft([
+    { floatingIp: 'bad', fixedIp: '10.0.0.2', bridge: 'nvb0' },
+  ]), /Invalid IPv4/);
 });

@@ -2124,7 +2124,7 @@ app.post('/api/networking/vpcs/:id/allocations', requireAuth, async (req, res) =
     const allocation = await novaAgentRequest(
       `/v1/networks/${encodeURIComponent(req.params.id)}/allocations`, 'POST', {
         ownerType: req.body?.ownerType, ownerId: req.body?.ownerId,
-        label: req.body?.label, ip: req.body?.ip,
+        label: req.body?.label, ip: req.body?.ip, mac: req.body?.mac,
       });
     await syncNovaAgentInventory();
     res.status(201).json(allocation);
@@ -2160,6 +2160,78 @@ app.put('/api/networking/vpcs/:id/firewall', requireAuth, async (req, res) => {
     const message = error instanceof Error ? error.message : 'Firewall update failed';
     await finishJob(jobId, 'failed', {}, message);
     res.status(502).json({ error: message, jobId });
+  }
+});
+
+app.put('/api/networking/vpcs/:id/dhcp', requireAuth, async (req, res) => {
+  const jobId = await createJob('network.dhcp', req.session.userId, 'network', req.params.id, {
+    enabled: req.body?.enabled !== false,
+  });
+  try {
+    const result = await novaAgentRequest(
+      `/v1/networks/${encodeURIComponent(req.params.id)}/dhcp`, 'PUT',
+      { enabled: req.body?.enabled, leaseSeconds: req.body?.leaseSeconds, dnsServers: req.body?.dnsServers },
+      60000);
+    await finishJob(jobId, 'succeeded', result);
+    await syncNovaAgentInventory();
+    res.json({ ...result, jobId });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'DHCP update failed';
+    await finishJob(jobId, 'failed', {}, message);
+    res.status(502).json({ error: message, jobId });
+  }
+});
+
+app.get('/api/networking/floating-ips', requireAuth, async (_req, res) => {
+  try {
+    res.json(await novaAgentRequest('/v1/floating-ips'));
+  } catch (error) {
+    res.status(502).json({ error: error instanceof Error ? error.message : 'Unable to load floating IPs' });
+  }
+});
+
+app.post('/api/networking/floating-ips', requireAuth, async (req, res) => {
+  try {
+    const item = await novaAgentRequest('/v1/floating-ips', 'POST', {
+      poolCidr: req.body?.poolCidr, ip: req.body?.ip, label: req.body?.label,
+    });
+    await syncNovaAgentInventory();
+    res.status(201).json(item);
+  } catch (error) {
+    res.status(502).json({ error: error instanceof Error ? error.message : 'Floating IP allocation failed' });
+  }
+});
+
+app.post('/api/networking/floating-ips/:id/associate', requireAuth, async (req, res) => {
+  try {
+    const item = await novaAgentRequest(
+      `/v1/floating-ips/${encodeURIComponent(req.params.id)}/associate`, 'POST',
+      { networkId: req.body?.networkId, fixedIp: req.body?.fixedIp }, 60000);
+    await syncNovaAgentInventory();
+    res.json(item);
+  } catch (error) {
+    res.status(502).json({ error: error instanceof Error ? error.message : 'Floating IP association failed' });
+  }
+});
+
+app.post('/api/networking/floating-ips/:id/disassociate', requireAuth, async (req, res) => {
+  try {
+    const item = await novaAgentRequest(
+      `/v1/floating-ips/${encodeURIComponent(req.params.id)}/disassociate`, 'POST', {}, 60000);
+    await syncNovaAgentInventory();
+    res.json(item);
+  } catch (error) {
+    res.status(502).json({ error: error instanceof Error ? error.message : 'Floating IP disassociation failed' });
+  }
+});
+
+app.delete('/api/networking/floating-ips/:id', requireAuth, async (req, res) => {
+  try {
+    await novaAgentRequest(`/v1/floating-ips/${encodeURIComponent(req.params.id)}`, 'DELETE');
+    await syncNovaAgentInventory();
+    res.status(204).end();
+  } catch (error) {
+    res.status(502).json({ error: error instanceof Error ? error.message : 'Floating IP release failed' });
   }
 });
 

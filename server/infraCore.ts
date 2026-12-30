@@ -282,3 +282,170 @@ export function parseQmpReply(buffer: string): { done: boolean; ok: boolean; err
   }
   return { done: false, ok: false, rest: buffer };
 }
+
+// --- DHCP (dnsmasq reservations) -------------------------------------------
+// DHCP serves the IPAM reservations: only allocations with a known MAC get
+// a dhcp-host line (static-only range, no dynamic pool to fight IPAM).
+// Allocations without a MAC are counted and reported, never invented.
+
+export interface DhcpConfig {
+  enabled: boolean;
+  leaseSeconds: number;
+  dnsServers: string[];
+}
+
+export function normalizeMac(input: string): string {
+  const text = String(input || '').trim().toLowerCase().replace(/-/g, ':');
+  if (!/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(text)) {
+    throw new Error(`Invalid MAC address: ${input}`);
+  }
+  if (text === '00:00:00:00:00:00' || text === 'ff:ff:ff:ff:ff:ff') {
+    throw new Error(`Invalid MAC address: ${input}`);
+  }
+  return text;
+}
+
+export function validateDhcpConfig(input: any, current?: DhcpConfig): DhcpConfig {
+  const enabled = input?.enabled === undefined ? Boolean(current?.enabled) : Boolean(input.enabled);
+  const leaseSeconds = input?.leaseSeconds === undefined
+    ? (current?.leaseSeconds ?? 86400) : Number(input.leaseSeconds);
+  if (!Number.isInteger(leaseSeconds) || leaseSeconds < 300 || leaseSeconds > 2592000) {
+    throw new Error('DHCP lease must be between 300 and 2592000 seconds');
+  }
+  const rawDns = input?.dnsServers === undefined ? (current?.dnsServers ?? []) : input.dnsServers;
+  if (!Array.isArray(rawDns) || rawDns.length > 4) {
+    throw new Error('DHCP DNS servers must be a list of at most 4 IPv4 addresses');
+  }
+  const dnsServers = rawDns.map((ip: any) => {
+    const text = String(ip || '').trim();
+    ipToInt(text); // throws on malformed
+    return text;
+  });
+  return { enabled, leaseSeconds, dnsServers: [...new Set(dnsServers)] };
+}
+
+export interface DhcpReservation { mac: string; ip: string; label: string }
+
+export function renderDnsmasqConfig(input: {
+  bridge: string;
+  cidr: string;
+  gateway: string;
+  config: DhcpConfig;
+  reservations: DhcpReservation[];
+  leaseFile: string;
+}): string {
+  if (!/^[A-Za-z0-9_.:-]{1,32}$/.test(input.bridge)) throw new Error('Invalid bridge name');
+  const parsed = parseCidr(input.cidr);
+  const netmask = intToIp((0xffffffff << (32 - parsed.prefix)) >>> 0);
+  const lines = [
+    '# NovaCloud DHCP for one tenant bridge — generated, do not edit.',
+    'port=0', // DHCP only; NovaMail/NovaGate own DNS surfaces elsewhere.
+    `interface=${input.bridge}`,
+    'bind-interfaces',
+    'dhcp-authoritative',
+    // Static-only: IPAM owns the address plan, dnsmasq only hands out
+    // the reservations below. No dynamic pool.
+    `dhcp-range=${parsed.network},static,${netmask},${input.config.leaseSeconds}s`,
+    `dhcp-option=option:router,${input.gateway}`,
+  ];
+  if (input.config.dnsServers.length) {
+    lines.push(`dhcp-option=option:dns-server,${input.config.dnsServers.join(',')}`);
+  }
+  lines.push(`dhcp-leasefile=${input.leaseFile}`);
+  const seenMac = new Set<string>();
+  const seenIp = new Set<string>();
+  for (const reservation of input.reservations) {
+    const mac = normalizeMac(reservation.mac);
+    if (!ipInCidr(reservation.ip, parsed.cidr)) {
+      throw new Error(`DHCP reservation ${reservation.ip} is outside ${parsed.cidr}`);
+    }
+    if (seenMac.has(mac)) throw new Error(`Duplicate DHCP MAC ${mac}`);
+    if (seenIp.has(reservation.ip)) throw new Error(`Duplicate DHCP address ${reservation.ip}`);
+    seenMac.add(mac);
+    seenIp.add(reservation.ip);
+    const host = String(reservation.label || '').trim().toLowerCase()
+      .replace(/[^a-z0-9-]/g, '-').replace(/^-+|-+$/g, '').slice(0, 63);
+    lines.push(host
+      ? `dhcp-host=${mac},${reservation.ip},${host},${input.config.leaseSeconds}s`
+      : `dhcp-host=${mac},${reservation.ip},${input.config.leaseSeconds}s`);
+  }
+  lines.push('');
+  return lines.join('\n');
+}
+
+// --- Floating IPs -----------------------------------------------------------
+// A floating IP is allocated from an operator-declared public pool CIDR
+// and associated to a fixed IPAM address on a tenant network. Association
+// renders nftables DNAT (inbound) + SNAT (outbound) so the fixed address
+// answers on the floating one. The pool must be routed to this host by
+// the operator's upstream — Nova cannot conjure public routing.
+
+export interface FloatingPool { cidr: string; first: string; last: string; count: number }
+
+export function parseFloatingPool(input: string): FloatingPool {
+  const text = String(input || '').trim();
+  const match = /^(?:(\d{1,3}(?:\.\d{1,3}){3})\/(\d{1,2})|(\d{1,3}(?:\.\d{1,3}){3}))$/.exec(text);
+  if (!match) throw new Error('Floating IP pool must be an IPv4 CIDR or a single IPv4 address');
+  const prefix = match[3] ? 32 : Number(match[2]);
+  if (prefix < 8 || prefix > 32) throw new Error('Floating IP pool prefix must be between /8 and /32');
+  const address = ipToInt(match[3] || match[1]);
+  const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+  const network = (address & mask) >>> 0;
+  const broadcast = (network | (~mask >>> 0)) >>> 0;
+  // /31 and /32 pools: every address is usable (point-to-point / host).
+  const first = prefix >= 31 ? network : network + 1;
+  const last = prefix >= 31 ? broadcast : broadcast - 1;
+  return {
+    cidr: `${intToIp(network)}/${prefix}`,
+    first: intToIp(first),
+    last: intToIp(last),
+    count: Math.max(0, last - first + 1),
+  };
+}
+
+export function allocateFloatingIp(poolCidr: string, taken: string[], requested?: string): string {
+  const pool = parseFloatingPool(poolCidr);
+  const takenSet = new Set((taken || []).map((ip) => String(ip).trim()));
+  const first = ipToInt(pool.first);
+  const last = ipToInt(pool.last);
+  if (requested) {
+    const ip = String(requested).trim();
+    const value = ipToInt(ip);
+    if (value < first || value > last) {
+      throw new Error(`${ip} is not in floating pool ${pool.cidr} (usable ${pool.first}–${pool.last})`);
+    }
+    if (takenSet.has(ip)) throw new Error(`${ip} is already allocated as a floating IP`);
+    return ip;
+  }
+  for (let value = first; value <= last; value += 1) {
+    const ip = intToIp(value);
+    if (!takenSet.has(ip)) return ip;
+  }
+  throw new Error(`No free floating IPs left in pool ${pool.cidr} (${pool.count} usable)`);
+}
+
+export interface FloatingMapping { floatingIp: string; fixedIp: string; bridge: string }
+
+export function renderFloatingNft(mappings: FloatingMapping[]): string {
+  const lines = [
+    'table inet nova_fip {',
+    '  chain prerouting {',
+    '    type nat hook prerouting priority -100; policy accept;',
+  ];
+  for (const mapping of mappings) {
+    ipToInt(mapping.floatingIp);
+    ipToInt(mapping.fixedIp);
+    if (!/^[A-Za-z0-9_.:-]{1,32}$/.test(mapping.bridge)) throw new Error('Invalid bridge name');
+    lines.push(`    ip daddr ${mapping.floatingIp} dnat ip to ${mapping.fixedIp} comment "nova:fip-in"`);
+  }
+  lines.push(
+    '  }',
+    '  chain postrouting {',
+    '    type nat hook postrouting priority 100; policy accept;',
+  );
+  for (const mapping of mappings) {
+    lines.push(`    oifname != "${mapping.bridge}" ip saddr ${mapping.fixedIp} snat ip to ${mapping.floatingIp} comment "nova:fip-out"`);
+  }
+  lines.push('  }', '}', '');
+  return lines.join('\n');
+}
