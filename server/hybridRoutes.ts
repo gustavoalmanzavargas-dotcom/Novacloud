@@ -206,7 +206,7 @@ export function registerHybridRoutes(app: Express, deps: HybridDeps): void {
         { row: 'SCCM -> Configuration Manager', state: 'partial', detail: 'Collections/packages/deployments/inventory/baselines control plane; execution via NexusRMM/NovaMDM adapters when configured, results from agent reports only.' },
         { row: 'MDT -> Autopilot', state: 'partial', detail: 'Registrations/profiles/task sequences + exact-match provisioning; imaging via ReForge. No zero-touch real-device proof yet.' },
         { row: 'WSUS -> Nova Update', state: 'partial', detail: 'Catalog from agent reports only, approvals/rings/promotion gate, compliance reporting. No WSUS protocol compatibility.' },
-        { row: 'Exchange -> NovaMail', state: 'partial', detail: 'Domains/mailboxes/aliases/lists/quotas/legal-hold administration + real SMTP receive/submission, IMAP mailbox access and MX relay queue (opt-in ports, STARTTLS + DKIM signing when operator cert/key configured). POP3/CalDAV/CardDAV not built.' },
+        { row: 'Exchange -> NovaMail', state: 'partial', detail: 'Domains/mailboxes/aliases/lists/quotas/legal-hold administration + real SMTP receive/submission, IMAP mailbox access and MX relay queue (opt-in ports, STARTTLS + DKIM signing when operator cert/key configured). CalDAV/CardDAV not built.' },
         { row: 'SharePoint -> Nova Sites', state: 'partial', detail: 'Sites/members/libraries with real blob upload/download, versioning, check-out/check-in, restore, soft-delete and resolvable/revocable sharing links (membership-enforced). WOPI host built (CheckFileInfo/GetFile/PutFile/Lock over Sites blobs; co-editing needs an operator-configured Collabora/OnlyOffice editor, interop not yet proven on a deployed editor), no SPFx/API compatibility, no sync client yet.' },
         { row: 'File/OneDrive + Backup -> LightNas', state: 'unverified', detail: 'Backup targets/jobs/runs + stack registry/health. LightNas SMB shares, own backup engine and Veeam interop are unverified until tested on a real LightNas; standard SMB/NFS/S3 target model only.' },
         { row: 'SQL -> managed SQL', state: 'partial', detail: 'PostgreSQL-first: real instance/database schemas, real login roles scoped to their instance, validated firewall CIDRs with default-deny check, snapshot backups with restore-test/restore, metrics. Single-node (no HA), no T-SQL/Azure SQL compatibility; MySQL/MariaDB/SQL Server not provisioned; pg_hba/host firewall still govern direct network access.' },
@@ -730,11 +730,12 @@ export function registerHybridRoutes(app: Express, deps: HybridDeps): void {
         smtpSubmission: 'built-opt-in (NOVAMAIL_SUBMISSION_PORT, AUTH + sender ownership)',
         imap: 'built-opt-in (NOVAMAIL_IMAP_PORT)',
         outboundRelay: 'built-opt-in (NOVAMAIL_RELAY=1, MX delivery from queue)',
-        pop3: 'not-built', caldav: 'not-built', carddav: 'not-built',
+        pop3: 'built-opt-in (NOVAMAIL_POP3_PORT, POP3S NOVAMAIL_POP3S_PORT)',
+        caldav: 'not-built', carddav: 'not-built',
         activesync: 'not-claimed', mapi: 'not-claimed', ews: 'not-claimed',
       },
       statusUrl: '/api/novamail/status',
-      note: 'NovaMail administration (domains/mailboxes/aliases/lists/quotas/legal hold) and the SMTP/IMAP data plane are real; listeners are opt-in by env port; STARTTLS/DKIM when operator cert/key configured (live state in the status API). Live listener state: GET /api/novamail/status. No Exchange equivalence is claimed.',
+      note: 'NovaMail administration (domains/mailboxes/aliases/lists/quotas/legal hold) and the SMTP/IMAP/POP3 data plane are real; listeners are opt-in by env port; STARTTLS/DKIM when operator cert/key configured (live state in the status API). Live listener state: GET /api/novamail/status. No Exchange equivalence is claimed.',
     });
   }));
 

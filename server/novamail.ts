@@ -7,6 +7,9 @@
 //                             the MAIL FROM address; external mail queues)
 //   NOVAMAIL_IMAP_PORT        IMAP (LOGIN with mailbox address + the
 //                             directory user's password)
+//   NOVAMAIL_POP3_PORT        POP3 INBOX access (USER/PASS, same login)
+//   NOVAMAIL_POP3S_PORT       POP3 over implicit TLS (e.g. 995); requires
+//                             the TLS PEM files below
 //   NOVAMAIL_RELAY=1          run the outbound MX relay worker
 //   NOVAMAIL_TLS_CERT_FILE / NOVAMAIL_TLS_KEY_FILE
 //                             PEM files enabling STARTTLS on SMTP +
@@ -27,7 +30,7 @@
 //                             submission (and relay of queued mail) from
 //                             that domain. The selector TXT record to
 //                             publish is reported by the status API.
-// Honest limits: no POP3/CalDAV/CardDAV/ActiveSync/MAPI/EWS, shared
+// Honest limits: no CalDAV/CardDAV/ActiveSync/MAPI/EWS, shared
 // mailboxes without an owning user cannot log in, no IMAP IDLE. External
 // delivery is queued, never faked as sent.
 import crypto from 'node:crypto';
@@ -104,6 +107,8 @@ export interface MailStore {
   setFlags(mailboxId: string, folder: string, uids: number[],
     mode: 'set' | 'add' | 'remove', flags: string[]): Promise<void>;
   expunge(mailboxId: string, folder: string): Promise<number[]>;
+  /** Delete exactly these UIDs (POP3 UPDATE state); other \Deleted flags untouched. */
+  deleteMessages(mailboxId: string, folder: string, uids: number[]): Promise<number>;
   copyMessages(mailboxId: string, fromFolder: string, uids: number[], toFolder: string): Promise<boolean>;
   dueQueue(limit: number): Promise<QueuedMail[]>;
   listQueue(limit: number): Promise<Omit<QueuedMail, 'raw'>[]>;
@@ -326,6 +331,13 @@ export function createMemoryMailStore(seed: {
       });
       messages.set(key, kept);
       return removedPositions;
+    },
+    async deleteMessages(mailboxId, folderName, uids) {
+      const key = folderKey(mailboxId, folderName);
+      const list = messages.get(key) || [];
+      const kept = list.filter((m) => !uids.includes(m.uid));
+      messages.set(key, kept);
+      return list.length - kept.length;
     },
     async copyMessages(mailboxId, fromFolder, uids, toFolder) {
       if (!folders.has(folderKey(mailboxId, toFolder))) return false;
@@ -565,6 +577,14 @@ export function createPgMailStore(pool: PoolLike): MailStore {
           [folder.id]);
       }
       return removed;
+    },
+    async deleteMessages(mailboxId, folderName, uids) {
+      const folder = await folderRow(mailboxId, folderName);
+      if (!folder || !uids.length) return 0;
+      const r = await q(
+        'DELETE FROM mail_messages WHERE folder_id = $1 AND uid = ANY($2::bigint[]) RETURNING uid',
+        [folder.id, uids]);
+      return r.rows.length;
     },
     async copyMessages(mailboxId, fromFolder, uids, toFolder) {
       if (!(await folderRow(mailboxId, toFolder))) return false;
@@ -1530,6 +1550,277 @@ export function startImapServer(options: {
 }
 
 // ---------------------------------------------------------------------------
+// POP3 (RFC 1939 + CAPA RFC 2449 + STLS RFC 2595): INBOX access over the
+// same mailboxes as IMAP. Message numbers are a snapshot taken at PASS;
+// DELE marks are applied only in the UPDATE state on QUIT — a dropped
+// connection deletes nothing. UIDL is `<uidValidity>-<uid>`, stable across
+// sessions. One POP3 session per mailbox per process (maildrop lock);
+// APOP is not offered because passwords are stored hashed, never plain.
+// ---------------------------------------------------------------------------
+const pop3Locks = new Set<string>();
+
+export function startPop3Server(options: {
+  store: MailStore;
+  verifyPassword: VerifyPassword;
+  port: number;
+  tls?: MailTlsOptions | null;
+  /** Implicit TLS from the first byte (POP3S 995); requires tls options. */
+  implicitTls?: boolean;
+}): MailServerHandle {
+  const { store, verifyPassword } = options;
+  const tlsOptions = options.tls || null;
+  let connections = 0;
+  const server = net.createServer((socket) => {
+    if (connections >= 100) { socket.end('-ERR Too many connections\r\n'); return; }
+    connections += 1;
+    socket.on('close', () => { connections -= 1; });
+    socket.setTimeout(10 * 60_000, () => socket.destroy());
+
+    const implicitTls = Boolean(options.implicitTls && tlsOptions);
+    let stream: net.Socket = socket;
+    let secure = implicitTls;
+    let buffer = '';
+    let pendingUser: string | null = null;
+    let identity: MailIdentity | null = null;
+    let snapshot: MailMessage[] = [];
+    let uidValidity = 0;
+    const deleted = new Set<number>(); // snapshot indexes marked by DELE
+    let failedAuth = 0;
+    let busy = Promise.resolve();
+
+    const send = (line: string) => stream.write(`${line}\r\n`);
+    const releaseLock = () => {
+      if (identity) pop3Locks.delete(identity.mailboxId);
+    };
+    socket.on('close', releaseLock);
+
+    if (implicitTls) {
+      const secureSocket = new tls.TLSSocket(socket, {
+        isServer: true,
+        secureContext: tls.createSecureContext(tlsOptions!),
+      });
+      secureSocket.on('error', () => socket.destroy());
+      stream = secureSocket as unknown as net.Socket;
+    }
+    send('+OK NovaMail POP3 ready');
+
+    const live = () => snapshot.filter((_, i) => !deleted.has(i));
+    const messageAt = (arg: string): { index: number; message: MailMessage } | null => {
+      const n = Number(arg);
+      if (!Number.isInteger(n) || n < 1 || n > snapshot.length || deleted.has(n - 1)) return null;
+      return { index: n - 1, message: snapshot[n - 1] };
+    };
+
+    async function handleLine(line: string): Promise<void> {
+      const space = line.indexOf(' ');
+      const command = (space < 0 ? line : line.slice(0, space)).toUpperCase();
+      const arg = space < 0 ? '' : line.slice(space + 1).trim();
+
+      if (command === 'CAPA') {
+        send('+OK Capability list follows');
+        send('TOP');
+        send('UIDL');
+        send('USER');
+        if (tlsOptions && !secure && !identity) send('STLS');
+        send('EXPIRE NEVER');
+        send('IMPLEMENTATION NovaMail');
+        send('.');
+        return;
+      }
+      if (command === 'STLS') {
+        if (!tlsOptions || secure || identity) { send('-ERR STLS not available'); return; }
+        send('+OK Begin TLS negotiation');
+        upgradeToTls();
+        return;
+      }
+      if (command === 'QUIT') {
+        if (identity && deleted.size) {
+          const uids = [...deleted].map((i) => snapshot[i].uid);
+          await store.deleteMessages(identity.mailboxId, 'INBOX', uids);
+          send(`+OK NovaMail POP3 signing off (${uids.length} message${uids.length === 1 ? '' : 's'} deleted)`);
+        } else {
+          send('+OK NovaMail POP3 signing off');
+        }
+        releaseLock();
+        identity = null;
+        stream.end();
+        return;
+      }
+      if (command === 'NOOP') { send('+OK'); return; }
+
+      if (!identity) {
+        if (command === 'USER') {
+          if (tlsOptions && !secure) { send('-ERR STLS required before USER'); return; }
+          if (!arg) { send('-ERR USER requires a mailbox address'); return; }
+          pendingUser = arg;
+          send('+OK User accepted, send PASS');
+          return;
+        }
+        if (command === 'PASS') {
+          if (!pendingUser) { send('-ERR USER first'); return; }
+          const found = await store.authenticate(pendingUser);
+          const ok = found !== null && await verifyPassword(arg, found.passwordHash);
+          pendingUser = null;
+          if (!ok || !found) {
+            failedAuth += 1;
+            send('-ERR Authentication failed');
+            if (failedAuth >= 5) stream.end();
+            return;
+          }
+          if (pop3Locks.has(found.mailboxId)) {
+            send('-ERR Mailbox is locked by another POP3 session');
+            return;
+          }
+          pop3Locks.add(found.mailboxId);
+          identity = found;
+          const folders = await store.listFolders(found.mailboxId);
+          uidValidity = folders.find((f) => f.name === 'INBOX')?.uidValidity || 0;
+          snapshot = await store.listMessages(found.mailboxId, 'INBOX');
+          const octets = snapshot.reduce((sum, m) => sum + m.size, 0);
+          send(`+OK Mailbox ready: ${snapshot.length} message${snapshot.length === 1 ? '' : 's'} (${octets} octets)`);
+          return;
+        }
+        if (command === 'APOP' || command === 'AUTH') {
+          send('-ERR Not supported; use USER/PASS (over STLS or POP3S when TLS is configured)');
+          return;
+        }
+        send('-ERR Authenticate with USER/PASS first');
+        return;
+      }
+
+      // TRANSACTION state.
+      switch (command) {
+        case 'STAT': {
+          const messages = live();
+          send(`+OK ${messages.length} ${messages.reduce((sum, m) => sum + m.size, 0)}`);
+          return;
+        }
+        case 'LIST': {
+          if (arg) {
+            const found = messageAt(arg);
+            if (!found) { send('-ERR No such message'); return; }
+            send(`+OK ${found.index + 1} ${found.message.size}`);
+            return;
+          }
+          const messages = live();
+          send(`+OK ${messages.length} messages (${messages.reduce((sum, m) => sum + m.size, 0)} octets)`);
+          snapshot.forEach((message, i) => {
+            if (!deleted.has(i)) send(`${i + 1} ${message.size}`);
+          });
+          send('.');
+          return;
+        }
+        case 'UIDL': {
+          if (arg) {
+            const found = messageAt(arg);
+            if (!found) { send('-ERR No such message'); return; }
+            send(`+OK ${found.index + 1} ${uidValidity}-${found.message.uid}`);
+            return;
+          }
+          send('+OK Unique-id listing follows');
+          snapshot.forEach((message, i) => {
+            if (!deleted.has(i)) send(`${i + 1} ${uidValidity}-${message.uid}`);
+          });
+          send('.');
+          return;
+        }
+        case 'RETR': {
+          const found = messageAt(arg);
+          if (!found) { send('-ERR No such message'); return; }
+          send(`+OK ${found.message.size} octets`);
+          stream.write(dotStuff(found.message.raw));
+          send('.');
+          if (!found.message.flags.includes('\\Seen')) {
+            await store.setFlags(identity.mailboxId, 'INBOX', [found.message.uid], 'add', ['\\Seen']);
+          }
+          return;
+        }
+        case 'TOP': {
+          const [num, linesArg] = arg.split(/\s+/);
+          const found = messageAt(num || '');
+          const wanted = Number(linesArg);
+          if (!found || !Number.isInteger(wanted) || wanted < 0) {
+            send('-ERR TOP requires a message number and a non-negative line count');
+            return;
+          }
+          const text = found.message.raw.toString('latin1').replace(/\r\n|\r|\n/g, '\r\n');
+          const splitAt = text.indexOf('\r\n\r\n');
+          const head = splitAt < 0 ? text : text.slice(0, splitAt + 2);
+          const bodyLines = splitAt < 0 ? [] : text.slice(splitAt + 4).split('\r\n');
+          // A trailing CRLF yields a final empty element, not a body line.
+          if (bodyLines.length && bodyLines[bodyLines.length - 1] === '') bodyLines.pop();
+          const top = `${head}\r\n${bodyLines.slice(0, wanted).join('\r\n')}${wanted > 0 && bodyLines.length ? '\r\n' : ''}`;
+          send('+OK Top of message follows');
+          stream.write(dotStuff(Buffer.from(top, 'latin1')));
+          send('.');
+          return;
+        }
+        case 'DELE': {
+          const found = messageAt(arg);
+          if (!found) { send('-ERR No such message'); return; }
+          deleted.add(found.index);
+          send(`+OK Message ${found.index + 1} marked for deletion (applied on QUIT)`);
+          return;
+        }
+        case 'RSET': {
+          deleted.clear();
+          const messages = live();
+          send(`+OK ${messages.length} messages (${messages.reduce((sum, m) => sum + m.size, 0)} octets)`);
+          return;
+        }
+        case 'USER':
+        case 'PASS':
+          send('-ERR Already authenticated');
+          return;
+        default:
+          send('-ERR Unknown command');
+      }
+    }
+
+    function onData(chunk: string): void {
+      buffer += chunk;
+      if (buffer.length > 64 * 1024) { socket.destroy(); return; }
+      const lines: string[] = [];
+      let index: number;
+      while ((index = buffer.indexOf('\n')) >= 0) {
+        lines.push(buffer.slice(0, index).replace(/\r$/, ''));
+        buffer = buffer.slice(index + 1);
+      }
+      if (!lines.length) return;
+      const drain = async () => {
+        for (const line of lines) {
+          if (line.length > 4096) { send('-ERR Line too long'); continue; }
+          await handleLine(line);
+        }
+      };
+      busy = busy.then(drain).catch(() => {
+        if (!socket.destroyed) send('-ERR Internal error');
+      });
+    }
+    function attach(next: net.Socket): void {
+      stream = next;
+      next.setEncoding('latin1');
+      next.on('data', onData);
+      next.on('error', () => undefined);
+    }
+    function upgradeToTls(): void {
+      stream.removeListener('data', onData);
+      buffer = '';
+      pendingUser = null;
+      const secureSocket = new tls.TLSSocket(socket, {
+        isServer: true,
+        secureContext: tls.createSecureContext(tlsOptions!),
+      });
+      secure = true;
+      secureSocket.on('error', () => socket.destroy());
+      attach(secureSocket as unknown as net.Socket);
+    }
+    attach(stream);
+  });
+  return listenHandle(server, options.port);
+}
+
+// ---------------------------------------------------------------------------
 // Outbound relay: real SMTP client to the recipient domain's MX hosts.
 // Injectable resolver/connector so tests prove it against a local server;
 // production defaults are DNS MX + TCP 25. Failures stay queued with
@@ -1736,6 +2027,7 @@ export interface NovaMailDeps {
 export function registerNovaMailRoutes(app: Express, deps: NovaMailDeps): {
   smtp: MailServerHandle; submission: MailServerHandle; imap: MailServerHandle;
   smtps: MailServerHandle; imaps: MailServerHandle;
+  pop3: MailServerHandle; pop3s: MailServerHandle;
   relayEnabled: boolean; store: MailStore;
 } {
   const store = createPgMailStore(deps.pool);
@@ -1744,6 +2036,8 @@ export function registerNovaMailRoutes(app: Express, deps: NovaMailDeps): {
   const imapPort = Number(process.env.NOVAMAIL_IMAP_PORT || 0);
   const smtpsPort = Number(process.env.NOVAMAIL_SMTPS_PORT || 0);
   const imapsPort = Number(process.env.NOVAMAIL_IMAPS_PORT || 0);
+  const pop3Port = Number(process.env.NOVAMAIL_POP3_PORT || 0);
+  const pop3sPort = Number(process.env.NOVAMAIL_POP3S_PORT || 0);
   const dmarcEnforce = process.env.NOVAMAIL_DMARC_ENFORCE === '1';
   const inboundAuthEnabled = dmarcEnforce || process.env.NOVAMAIL_INBOUND_AUTH === '1';
   const tlsConfig = loadMailTlsFromEnv();
@@ -1764,8 +2058,8 @@ export function registerNovaMailRoutes(app: Express, deps: NovaMailDeps): {
   });
   // Implicit-TLS listeners need the PEM pair; without it they stay off
   // and the status API says why instead of listening in plain text.
-  if ((smtpsPort || imapsPort) && !tlsConfig.tls) {
-    console.error('[novamail] NOVAMAIL_SMTPS_PORT/NOVAMAIL_IMAPS_PORT need NOVAMAIL_TLS_CERT_FILE and NOVAMAIL_TLS_KEY_FILE; implicit-TLS listeners not started');
+  if ((smtpsPort || imapsPort || pop3sPort) && !tlsConfig.tls) {
+    console.error('[novamail] NOVAMAIL_SMTPS_PORT/NOVAMAIL_IMAPS_PORT/NOVAMAIL_POP3S_PORT need NOVAMAIL_TLS_CERT_FILE and NOVAMAIL_TLS_KEY_FILE; implicit-TLS listeners not started');
   }
   const smtps = startSmtpServer({
     store, verifyPassword: deps.verifyPassword,
@@ -1775,6 +2069,13 @@ export function registerNovaMailRoutes(app: Express, deps: NovaMailDeps): {
   const imaps = startImapServer({
     store, verifyPassword: deps.verifyPassword,
     port: tlsConfig.tls ? imapsPort : 0, tls: tlsConfig.tls, implicitTls: true,
+  });
+  const pop3 = startPop3Server({
+    store, verifyPassword: deps.verifyPassword, port: pop3Port, tls: tlsConfig.tls,
+  });
+  const pop3s = startPop3Server({
+    store, verifyPassword: deps.verifyPassword,
+    port: tlsConfig.tls ? pop3sPort : 0, tls: tlsConfig.tls, implicitTls: true,
   });
   const relayEnabled = process.env.NOVAMAIL_RELAY === '1';
   if (relayEnabled) {
@@ -1795,7 +2096,7 @@ export function registerNovaMailRoutes(app: Express, deps: NovaMailDeps): {
     const listener = (handle: MailServerHandle, envName: string) => ({
       state: handle.listening ? 'listening' : 'not-enabled',
       port: handle.listening ? handle.port : null,
-      enable: `Set ${envName} (e.g. ${envName}=${envName === 'NOVAMAIL_IMAPS_PORT' ? '4993' : envName === 'NOVAMAIL_SMTPS_PORT' ? '4465' : envName.includes('IMAP') ? '1143' : envName.includes('SUBMISSION') ? '1587' : '2525'}) and restart`,
+      enable: `Set ${envName} (e.g. ${envName}=${envName === 'NOVAMAIL_IMAPS_PORT' ? '4993' : envName === 'NOVAMAIL_SMTPS_PORT' ? '4465' : envName === 'NOVAMAIL_POP3S_PORT' ? '4995' : envName.includes('POP3') ? '1110' : envName.includes('IMAP') ? '1143' : envName.includes('SUBMISSION') ? '1587' : '2525'}) and restart`,
     });
     res.json({
       ...counts,
@@ -1826,7 +2127,7 @@ export function registerNovaMailRoutes(app: Express, deps: NovaMailDeps): {
           starttls: 'opportunistic when the MX advertises it; failed TLS keeps mail queued, never plaintext downgrade',
         },
         starttls: tlsConfig.tls
-          ? { state: 'configured', detail: 'STARTTLS advertised on SMTP, submission and IMAP; AUTH/LOGIN require TLS first' }
+          ? { state: 'configured', detail: 'STARTTLS advertised on SMTP, submission and IMAP (STLS on POP3); AUTH/LOGIN/USER require TLS first' }
           : { state: 'not-configured', detail: tlsConfig.error || 'Set NOVAMAIL_TLS_CERT_FILE and NOVAMAIL_TLS_KEY_FILE (PEM) and restart; until then listeners are plain text — private network or TLS proxy only' },
         dkim: dkimConfig.dkim
           ? {
@@ -1838,12 +2139,21 @@ export function registerNovaMailRoutes(app: Express, deps: NovaMailDeps): {
             detail: 'Authenticated submission mail from this domain is signed rsa-sha256 relaxed/relaxed; publish dnsRecord as a TXT record',
           }
           : { state: 'not-configured', detail: dkimConfig.error || 'Set NOVAMAIL_DKIM_DOMAIN, NOVAMAIL_DKIM_SELECTOR and NOVAMAIL_DKIM_PRIVATE_KEY_FILE and restart' },
-        pop3: 'not-built', caldav: 'not-built', carddav: 'not-built',
+        pop3: { ...listener(pop3, 'NOVAMAIL_POP3_PORT'),
+          commands: 'CAPA/USER/PASS/STAT/LIST/RETR/TOP/DELE/RSET/UIDL/NOOP/QUIT over INBOX; DELE applies only on QUIT; one session per mailbox',
+          detail: tlsConfig.tls
+            ? 'STLS advertised; USER requires TLS first'
+            : 'Plain text until TLS files are configured — private network or TLS proxy only' },
+        pop3s: { ...listener(pop3s, 'NOVAMAIL_POP3S_PORT'),
+          detail: tlsConfig.tls
+            ? 'POP3 over implicit TLS (995)'
+            : 'Needs NOVAMAIL_TLS_CERT_FILE and NOVAMAIL_TLS_KEY_FILE; not started without them' },
+        caldav: 'not-built', carddav: 'not-built',
         activesync: 'not-claimed', mapi: 'not-claimed', ews: 'not-claimed',
       },
       limits: (tlsConfig.tls
-        ? 'STARTTLS configured for SMTP/submission/IMAP. '
-        : 'Plain SMTP/IMAP until TLS files are configured — private network or TLS-terminating proxy. ') +
+        ? 'STARTTLS configured for SMTP/submission/IMAP/POP3. '
+        : 'Plain SMTP/IMAP/POP3 until TLS files are configured — private network or TLS-terminating proxy. ') +
         (dkimConfig.dkim ? 'DKIM signing configured. ' : 'No DKIM signing until configured. ') +
         (inboundAuthEnabled
           ? `Inbound SPF/DKIM/DMARC evaluation on${dmarcEnforce ? ' with DMARC enforcement' : ''}. `
@@ -1874,5 +2184,5 @@ export function registerNovaMailRoutes(app: Express, deps: NovaMailDeps): {
     res.json(result);
   }));
 
-  return { smtp, submission, imap, smtps, imaps, relayEnabled, store };
+  return { smtp, submission, imap, smtps, imaps, pop3, pop3s, relayEnabled, store };
 }
