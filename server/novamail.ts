@@ -13,6 +13,14 @@
 //                             submission + IMAP (AUTH/LOGIN then require
 //                             TLS first). Without them the listeners are
 //                             plain text and status says so plainly.
+//   NOVAMAIL_SMTPS_PORT       submission over implicit TLS (e.g. 465);
+//                             requires the TLS PEM files below
+//   NOVAMAIL_IMAPS_PORT       IMAP over implicit TLS (e.g. 993);
+//                             requires the TLS PEM files below
+//   NOVAMAIL_INBOUND_AUTH=1   evaluate SPF + DKIM + DMARC on inbound
+//                             receive mail and stamp Authentication-Results
+//   NOVAMAIL_DMARC_ENFORCE=1  also enforce DMARC policy: p=reject mail is
+//                             refused 550, p=quarantine lands in Junk
 //   NOVAMAIL_DKIM_DOMAIN / NOVAMAIL_DKIM_SELECTOR /
 //   NOVAMAIL_DKIM_PRIVATE_KEY_FILE
 //                             DKIM rsa-sha256 signing for authenticated
@@ -34,6 +42,7 @@ import {
   imapQuote, normalizeAddress, normalizeFlags, normalizeFolderName, parseHeaders,
   parseSequenceSet, parseSmtpPath,
 } from './novamailCore.ts';
+import { evaluateInboundAuth, type MailAuthResolver } from './mailAuth.ts';
 
 export interface MailIdentity {
   mailboxId: string;
@@ -671,6 +680,11 @@ export function startSmtpServer(options: {
   tls?: MailTlsOptions | null;
   /** When set, authenticated mail from the DKIM domain is signed. */
   dkim?: MailDkimOptions | null;
+  /** Implicit TLS from the first byte (SMTPS 465); requires tls options. */
+  implicitTls?: boolean;
+  /** Receive mode only: SPF/DKIM/DMARC evaluation + Authentication-Results.
+   *  enforce=true refuses DMARC p=reject mail and files p=quarantine in Junk. */
+  inboundAuth?: { enforce?: boolean; resolver?: MailAuthResolver } | null;
 }): MailServerHandle {
   const { store, verifyPassword, submission } = options;
   const tlsOptions = options.tls || null;
@@ -682,10 +696,12 @@ export function startSmtpServer(options: {
     socket.on('close', () => { connections -= 1; });
     socket.setTimeout(120_000, () => socket.destroy());
 
+    const implicitTls = Boolean(options.implicitTls && tlsOptions);
     let stream: net.Socket = socket;
-    let secure = false;
+    let secure = implicitTls;
     let buffer = '';
     let greeted = false;
+    let heloDomain = '';
     let identity: MailIdentity | null = null;
     let sender: string | null = null;
     let recipients: { address: string; resolution: RecipientResolution }[] = [];
@@ -698,6 +714,14 @@ export function startSmtpServer(options: {
 
     const send = (line: string) => stream.write(`${line}\r\n`);
     const resetTransaction = () => { sender = null; recipients = []; };
+    if (implicitTls) {
+      const secureSocket = new tls.TLSSocket(socket, {
+        isServer: true,
+        secureContext: tls.createSecureContext(tlsOptions!),
+      });
+      secureSocket.on('error', () => socket.destroy());
+      stream = secureSocket as unknown as net.Socket;
+    }
     send(`220 ${HOSTNAME()} NovaMail ${submission ? 'submission' : 'SMTP'} ready`);
 
     async function finishData(): Promise<void> {
@@ -711,7 +735,35 @@ export function startSmtpServer(options: {
       }
       const received = `Received: from ${socket.remoteAddress || 'unknown'} by ${HOSTNAME()} ` +
         `with ${submission ? 'ESMTPSA' : secure ? 'ESMTPS' : 'ESMTP'} id ${crypto.randomUUID()}; ${new Date().toUTCString()}\r\n`;
-      let raw: Buffer = Buffer.from(received + (rawText.endsWith('\r\n') ? rawText : `${rawText}\r\n`), 'latin1');
+      let authHeader = '';
+      let deliverFolder: string | undefined;
+      if (!submission && options.inboundAuth) {
+        try {
+          const verdict = await evaluateInboundAuth({
+            raw: Buffer.from(rawText, 'latin1'),
+            ip: socket.remoteAddress || '',
+            mailFrom: sender || '',
+            heloDomain,
+            hostname: HOSTNAME(),
+            resolver: options.inboundAuth.resolver,
+          });
+          authHeader = verdict.header;
+          if (options.inboundAuth.enforce && verdict.dmarc.result === 'fail') {
+            if (verdict.dmarc.disposition === 'reject') {
+              send(`550 5.7.1 DMARC policy reject for ${verdict.dmarc.fromDomain}`);
+              resetTransaction();
+              return;
+            }
+            if (verdict.dmarc.disposition === 'quarantine') deliverFolder = 'Junk';
+          }
+        } catch (error) {
+          // Evaluation failure never silently passes as authenticated:
+          // stamp temperror and deliver (enforcement needs a real verdict).
+          console.error('[novamail] inbound auth evaluation failed:', (error as Error).message);
+          authHeader = `Authentication-Results: ${HOSTNAME()}; dmarc=temperror\r\n`;
+        }
+      }
+      let raw: Buffer = Buffer.from(authHeader + received + (rawText.endsWith('\r\n') ? rawText : `${rawText}\r\n`), 'latin1');
       // DKIM-sign only authenticated submission mail from our domain —
       // never inbound receive traffic, whose sender can be spoofed.
       if (submission && identity) {
@@ -735,7 +787,7 @@ export function startSmtpServer(options: {
       }
       try {
         for (const mailboxId of mailboxIds) {
-          await store.deliver(mailboxId, raw, sender || '');
+          await store.deliver(mailboxId, raw, sender || '', deliverFolder);
         }
         for (const addr of external) {
           await store.queueOutbound(sender || '', addr, raw);
@@ -790,6 +842,7 @@ export function startSmtpServer(options: {
         case 'EHLO':
         case 'HELO': {
           greeted = true;
+          heloDomain = rest.trim().split(/\s+/)[0]?.toLowerCase() || '';
           if (verb === 'HELO') { send(`250 ${HOSTNAME()}`); break; }
           const extensions = [
             `250-${HOSTNAME()} greets ${rest.trim() || 'client'}`,
@@ -961,7 +1014,7 @@ export function startSmtpServer(options: {
       secureSocket.on('error', () => socket.destroy());
       attach(secureSocket as unknown as net.Socket);
     }
-    attach(socket);
+    attach(stream);
   });
   return listenHandle(server, options.port);
 }
@@ -1012,6 +1065,8 @@ export function startImapServer(options: {
   verifyPassword: VerifyPassword;
   port: number;
   tls?: MailTlsOptions | null;
+  /** Implicit TLS from the first byte (IMAPS 993); requires tls options. */
+  implicitTls?: boolean;
 }): MailServerHandle {
   const { store, verifyPassword } = options;
   const tlsOptions = options.tls || null;
@@ -1022,8 +1077,9 @@ export function startImapServer(options: {
     socket.on('close', () => { connections -= 1; });
     socket.setTimeout(30 * 60_000, () => socket.destroy());
 
+    const implicitTls = Boolean(options.implicitTls && tlsOptions);
     let stream: net.Socket = socket;
-    let secure = false;
+    let secure = implicitTls;
     let buffer = '';
     let identity: MailIdentity | null = null;
     let selected: { folder: MailFolder; readOnly: boolean } | null = null;
@@ -1039,6 +1095,14 @@ export function startImapServer(options: {
       else if (!identity) parts.push('AUTH=PLAIN');
       return parts.join(' ');
     };
+    if (implicitTls) {
+      const secureSocket = new tls.TLSSocket(socket, {
+        isServer: true,
+        secureContext: tls.createSecureContext(tlsOptions!),
+      });
+      secureSocket.on('error', () => socket.destroy());
+      stream = secureSocket as unknown as net.Socket;
+    }
     send(`* OK [CAPABILITY ${capabilities()}] NovaMail IMAP ready`);
 
     async function folderOrNull(name: string): Promise<MailFolder | null> {
@@ -1460,7 +1524,7 @@ export function startImapServer(options: {
       secureSocket.on('error', () => socket.destroy());
       attach(secureSocket as unknown as net.Socket);
     }
-    attach(socket);
+    attach(stream);
   });
   return listenHandle(server, options.port);
 }
@@ -1671,12 +1735,17 @@ export interface NovaMailDeps {
 
 export function registerNovaMailRoutes(app: Express, deps: NovaMailDeps): {
   smtp: MailServerHandle; submission: MailServerHandle; imap: MailServerHandle;
+  smtps: MailServerHandle; imaps: MailServerHandle;
   relayEnabled: boolean; store: MailStore;
 } {
   const store = createPgMailStore(deps.pool);
   const smtpPort = Number(process.env.NOVAMAIL_SMTP_PORT || 0);
   const submissionPort = Number(process.env.NOVAMAIL_SUBMISSION_PORT || 0);
   const imapPort = Number(process.env.NOVAMAIL_IMAP_PORT || 0);
+  const smtpsPort = Number(process.env.NOVAMAIL_SMTPS_PORT || 0);
+  const imapsPort = Number(process.env.NOVAMAIL_IMAPS_PORT || 0);
+  const dmarcEnforce = process.env.NOVAMAIL_DMARC_ENFORCE === '1';
+  const inboundAuthEnabled = dmarcEnforce || process.env.NOVAMAIL_INBOUND_AUTH === '1';
   const tlsConfig = loadMailTlsFromEnv();
   if (tlsConfig.error) console.error('[novamail]', tlsConfig.error);
   const dkimConfig = loadMailDkimFromEnv();
@@ -1684,6 +1753,7 @@ export function registerNovaMailRoutes(app: Express, deps: NovaMailDeps): {
   const smtp = startSmtpServer({
     store, verifyPassword: deps.verifyPassword, port: smtpPort, submission: false,
     tls: tlsConfig.tls,
+    inboundAuth: inboundAuthEnabled ? { enforce: dmarcEnforce } : null,
   });
   const submission = startSmtpServer({
     store, verifyPassword: deps.verifyPassword, port: submissionPort, submission: true,
@@ -1691,6 +1761,20 @@ export function registerNovaMailRoutes(app: Express, deps: NovaMailDeps): {
   });
   const imap = startImapServer({
     store, verifyPassword: deps.verifyPassword, port: imapPort, tls: tlsConfig.tls,
+  });
+  // Implicit-TLS listeners need the PEM pair; without it they stay off
+  // and the status API says why instead of listening in plain text.
+  if ((smtpsPort || imapsPort) && !tlsConfig.tls) {
+    console.error('[novamail] NOVAMAIL_SMTPS_PORT/NOVAMAIL_IMAPS_PORT need NOVAMAIL_TLS_CERT_FILE and NOVAMAIL_TLS_KEY_FILE; implicit-TLS listeners not started');
+  }
+  const smtps = startSmtpServer({
+    store, verifyPassword: deps.verifyPassword,
+    port: tlsConfig.tls ? smtpsPort : 0, submission: true,
+    tls: tlsConfig.tls, dkim: dkimConfig.dkim, implicitTls: true,
+  });
+  const imaps = startImapServer({
+    store, verifyPassword: deps.verifyPassword,
+    port: tlsConfig.tls ? imapsPort : 0, tls: tlsConfig.tls, implicitTls: true,
   });
   const relayEnabled = process.env.NOVAMAIL_RELAY === '1';
   if (relayEnabled) {
@@ -1711,7 +1795,7 @@ export function registerNovaMailRoutes(app: Express, deps: NovaMailDeps): {
     const listener = (handle: MailServerHandle, envName: string) => ({
       state: handle.listening ? 'listening' : 'not-enabled',
       port: handle.listening ? handle.port : null,
-      enable: `Set ${envName} (e.g. ${envName}=${envName.includes('IMAP') ? '1143' : envName.includes('SUBMISSION') ? '1587' : '2525'}) and restart`,
+      enable: `Set ${envName} (e.g. ${envName}=${envName === 'NOVAMAIL_IMAPS_PORT' ? '4993' : envName === 'NOVAMAIL_SMTPS_PORT' ? '4465' : envName.includes('IMAP') ? '1143' : envName.includes('SUBMISSION') ? '1587' : '2525'}) and restart`,
     });
     res.json({
       ...counts,
@@ -1720,6 +1804,21 @@ export function registerNovaMailRoutes(app: Express, deps: NovaMailDeps): {
         smtpReceive: listener(smtp, 'NOVAMAIL_SMTP_PORT'),
         smtpSubmission: { ...listener(submission, 'NOVAMAIL_SUBMISSION_PORT'), auth: 'LOGIN/PLAIN, sender ownership enforced' },
         imap: { ...listener(imap, 'NOVAMAIL_IMAP_PORT'), commands: 'LOGIN/LIST/CREATE/DELETE/SELECT/STATUS/APPEND/FETCH/STORE/SEARCH/COPY/EXPUNGE (UID variants included)' },
+        smtps: { ...listener(smtps, 'NOVAMAIL_SMTPS_PORT'),
+          detail: tlsConfig.tls
+            ? 'Submission over implicit TLS (465); AUTH LOGIN/PLAIN, sender ownership enforced'
+            : 'Needs NOVAMAIL_TLS_CERT_FILE and NOVAMAIL_TLS_KEY_FILE; not started without them' },
+        imaps: { ...listener(imaps, 'NOVAMAIL_IMAPS_PORT'),
+          detail: tlsConfig.tls
+            ? 'IMAP over implicit TLS (993)'
+            : 'Needs NOVAMAIL_TLS_CERT_FILE and NOVAMAIL_TLS_KEY_FILE; not started without them' },
+        inboundAuth: inboundAuthEnabled
+          ? { state: 'enabled', enforce: dmarcEnforce,
+              detail: dmarcEnforce
+                ? 'SPF + DKIM + DMARC evaluated on inbound mail, Authentication-Results stamped; DMARC p=reject refused 550, p=quarantine filed in Junk'
+                : 'SPF + DKIM + DMARC evaluated on inbound mail, Authentication-Results stamped; policy not enforced (set NOVAMAIL_DMARC_ENFORCE=1)' }
+          : { state: 'not-enabled', enforce: false,
+              detail: 'Set NOVAMAIL_INBOUND_AUTH=1 to evaluate SPF/DKIM/DMARC on inbound mail; NOVAMAIL_DMARC_ENFORCE=1 also enforces DMARC policy' },
         outboundRelay: {
           state: relayEnabled ? 'enabled' : 'not-enabled',
           enable: 'Set NOVAMAIL_RELAY=1 and restart; queued mail then delivers to recipient MX hosts',
@@ -1746,6 +1845,9 @@ export function registerNovaMailRoutes(app: Express, deps: NovaMailDeps): {
         ? 'STARTTLS configured for SMTP/submission/IMAP. '
         : 'Plain SMTP/IMAP until TLS files are configured — private network or TLS-terminating proxy. ') +
         (dkimConfig.dkim ? 'DKIM signing configured. ' : 'No DKIM signing until configured. ') +
+        (inboundAuthEnabled
+          ? `Inbound SPF/DKIM/DMARC evaluation on${dmarcEnforce ? ' with DMARC enforcement' : ''}. `
+          : 'Inbound SPF/DMARC evaluation off until NOVAMAIL_INBOUND_AUTH=1. ') +
         'Shared mailboxes without an owning directory user cannot log in. ' +
         'External mail is queued until the relay delivers it; it is never reported sent early. ' +
         'No Exchange equivalence is claimed.',
@@ -1772,5 +1874,5 @@ export function registerNovaMailRoutes(app: Express, deps: NovaMailDeps): {
     res.json(result);
   }));
 
-  return { smtp, submission, imap, relayEnabled, store };
+  return { smtp, submission, imap, smtps, imaps, relayEnabled, store };
 }

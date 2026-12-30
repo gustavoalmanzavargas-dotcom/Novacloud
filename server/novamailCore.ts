@@ -387,9 +387,12 @@ export interface DkimVerifyResult {
 }
 
 /** Verify the first DKIM-Signature against a supplied public key (PEM). */
-export function dkimVerify(raw: Buffer, publicKeyPem: string): DkimVerifyResult {
+export function dkimVerify(raw: Buffer, publicKeyPem: string,
+  match?: { domain: string; selector: string }): DkimVerifyResult {
   const { headers, body } = splitMessage(raw);
-  const sigIndex = headers.findIndex((h) => h.name === 'dkim-signature');
+  const sigIndex = headers.findIndex((h) => h.name === 'dkim-signature'
+    && (!match || (new RegExp(`\\bd=${match.domain.replace(/\./g, '\\.')}\\b`, 'i').test(h.raw)
+      && new RegExp(`\\bs=${match.selector}\\b`, 'i').test(h.raw))));
   if (sigIndex < 0) return { valid: false, reason: 'no DKIM-Signature header' };
   const sigHeader = headers[sigIndex];
   const tags = new Map<string, string>();

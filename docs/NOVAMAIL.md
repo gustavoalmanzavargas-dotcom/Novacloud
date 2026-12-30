@@ -18,6 +18,10 @@ an outbound MX relay queue, all over PostgreSQL (`mail_folders`,
 | `NOVAMAIL_HOSTNAME` | SMTP greeting / EHLO name | Default `novamail.local` |
 | `NOVAMAIL_MAX_MESSAGE_BYTES` | Size cap | Default 25 MiB; advertised in EHLO SIZE, enforced on DATA/APPEND |
 | `NOVAMAIL_TLS_CERT_FILE` + `NOVAMAIL_TLS_KEY_FILE` | STARTTLS | PEM pair; STARTTLS advertised on SMTP, submission and IMAP. Submission AUTH and IMAP LOGIN then require TLS first (AUTH not advertised pre-TLS; IMAP advertises LOGINDISABLED). Without the files, listeners are plain text and the status API says so |
+| `NOVAMAIL_SMTPS_PORT` | Submission over implicit TLS (e.g. 465, or 4465 unprivileged) | TLS from the first byte; requires the PEM pair below — without it the listener stays off and status says why. AUTH + sender ownership as on 587 |
+| `NOVAMAIL_IMAPS_PORT` | IMAP over implicit TLS (e.g. 993, or 4993) | Same PEM requirement; LOGIN available immediately (no LOGINDISABLED) |
+| `NOVAMAIL_INBOUND_AUTH=1` | Inbound SPF/DKIM/DMARC evaluation | Receive mail is checked against the sender's published SPF record, DKIM selector TXT and DMARC policy; a real `Authentication-Results` header is stamped. DNS failures report `temperror`, never a fake pass |
+| `NOVAMAIL_DMARC_ENFORCE=1` | DMARC policy enforcement (implies inbound auth) | Aligned-fail mail under `p=reject` is refused `550 5.7.1`; `p=quarantine` is filed in Junk; `pct=` sampling honored |
 | `NOVAMAIL_DKIM_DOMAIN` + `NOVAMAIL_DKIM_SELECTOR` + `NOVAMAIL_DKIM_PRIVATE_KEY_FILE` | DKIM signing | rsa-sha256, relaxed/relaxed, From oversigned. Authenticated submission mail from the domain is signed before delivery/queue/Sent; queued mail is signed at relay time if unsigned. Inbound receive traffic is never signed. `GET /api/novamail/status` reports the exact selector TXT record to publish in DNS |
 
 Live state: `GET /api/novamail/status` (authenticated) reports each
@@ -53,17 +57,28 @@ queued counts. Admin: `GET /api/novamail/queue`,
 - **DKIM**: sign + verify helpers (`server/novamailCore.ts`), including the
   DNS TXT record rendering and public-key parsing from a TXT value for
   inbound verification. Publishing DNS stays an operator action.
+- **Inbound authentication** (`server/mailAuth.ts`, opt-in): SPF
+  evaluation (ip4/ip6/a/mx/include/exists/redirect, qualifiers, RFC 7208
+  10-lookup and 2-void limits), DKIM verification against the sender's
+  published selector key (up to 5 signatures), DMARC alignment
+  (relaxed/strict, `sp=` for subdomains, `pct=`) with optional policy
+  enforcement. Organizational domain is approximated without the full
+  public suffix list (last two labels, three for common two-label
+  suffixes) — that can only make alignment stricter, never a false pass.
+- **Implicit TLS**: SMTPS (465) and IMAPS (993) listeners alongside
+  STARTTLS, using the same operator PEM pair.
 
 ## Honest limits
 
-- **Plain text until configured**: STARTTLS needs the operator's PEM cert/key
-  files; DKIM needs the operator's private key file plus publishing the
-  selector TXT record in DNS. The status API reports configured /
-  not-configured honestly for both. No implicit-TLS ports (465/993) yet —
-  STARTTLS on the standard ports is the built path.
+- **Plain text until configured**: STARTTLS and implicit TLS (465/993)
+  need the operator's PEM cert/key files; DKIM needs the operator's
+  private key file plus publishing the selector TXT record in DNS. The
+  status API reports configured / not-configured honestly for all of it.
 - No POP3, CalDAV, CardDAV, ActiveSync, MAPI or EWS (status API says so).
-- SPF/DMARC evaluation of inbound mail is not built; DKIM verification
-  helpers exist but inbound policy enforcement is still to build.
+- Inbound SPF/DKIM/DMARC evaluation is opt-in (`NOVAMAIL_INBOUND_AUTH=1`)
+  and enforcement is a separate opt-in (`NOVAMAIL_DMARC_ENFORCE=1`);
+  neither is on until the operator turns it on. No ARC, no DMARC
+  aggregate/forensic report sending, no BIMI.
 - Shared/room/equipment mailboxes without an owning directory user can
   receive mail but cannot log in; delegate access is not built.
 - No IMAP IDLE/MOVE/THREAD/SORT/CONDSTORE, no Sieve/rules, no spam/AV
