@@ -352,6 +352,53 @@ app.use(session({
 }));
 app.use(writeRateLimit);
 
+// Nova Horizon (own instance, separate suite entrance) reads real
+// infrastructure counts from here with a shared bearer token the
+// operator sets on both sides (NOVACLOUD_HORIZON_TOKEN here,
+// NOVACLOUD_STATUS_TOKEN in Horizon). Counts only — no console access,
+// no resource detail, and 501 until the operator configures the token.
+app.get('/api/horizon/infra-summary', async (req, res) => {
+  const expected = String(process.env.NOVACLOUD_HORIZON_TOKEN || '');
+  if (!expected) {
+    return res.status(501).json({ error: 'NovaCloud Horizon summary is not configured (set NOVACLOUD_HORIZON_TOKEN)' });
+  }
+  const presented = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+  const a = Buffer.from(presented);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return res.status(401).json({ error: 'Invalid Horizon summary token' });
+  }
+  try {
+    const [hosts, counts] = await Promise.all([
+      pool.query(`SELECT status, last_seen_at FROM nova_hosts`),
+      pool.query(
+        `SELECT type, COUNT(*)::int AS count FROM resources
+          WHERE provider = 'nova-native' GROUP BY type`),
+    ]);
+    const now = Date.now();
+    const byType: Record<string, number> = {};
+    for (const row of counts.rows) byType[String(row.type)] = Number(row.count || 0);
+    const hostsOnline = hosts.rows.filter((row: any) =>
+      row.status === 'online' && row.last_seen_at
+      && new Date(row.last_seen_at).getTime() > now - 30000).length;
+    res.json({
+      ok: true,
+      product: 'NovaCloud',
+      hosts: hosts.rows.length,
+      hostsOnline,
+      vms: byType.vm || 0,
+      containers: byType.container || 0,
+      networks: byType.network || 0,
+      volumes: byType.storage || 0,
+      tenants: byType.tenant || 0,
+      attention: hosts.rows.length > 0 && hostsOnline === 0 ? 1 : 0,
+      checkedAt: new Date().toISOString(),
+    });
+  } catch {
+    res.status(503).json({ error: 'NovaCloud summary unavailable (database)' });
+  }
+});
+
 app.get('/api/health', async (_req, res) => {
   try {
     await pool.query('SELECT 1');
@@ -1326,10 +1373,34 @@ app.patch('/api/clients/:id/resources', requireAuth, async (req, res) => {
   const requestedVcpu = Number(req.body?.vCpu ?? tenant.vCpuAllocated);
   const requestedRam = Number(req.body?.ramGb ?? tenant.ramGbAllocated);
   const requestedStorage = Number(req.body?.storageGb ?? tenant.storageGbAllocated);
-  if (requestedVcpu !== Number(tenant.vCpuAllocated) || requestedRam !== Number(tenant.ramGbAllocated) || requestedStorage !== Number(tenant.storageGbAllocated)) {
-    return res.status(409).json({ error: 'Live tenant VM resize is not enabled yet. Nova will not report a resource change that was not applied to the VM.' });
+  if (requestedVcpu === Number(tenant.vCpuAllocated) && requestedRam === Number(tenant.ramGbAllocated) && requestedStorage === Number(tenant.storageGbAllocated)) {
+    return res.json({ id: result.rows[0].id, ...tenant });
   }
-  res.json({ id: result.rows[0].id, ...tenant });
+  if (!tenant.vmId) return res.status(409).json({ error: 'Client instance is missing its Nova VM reference' });
+  // Real resize through the Nova Agent (VM must be stopped; disk grows
+  // only). The tenant record updates only after the agent applied it —
+  // Nova never reports a resource change that was not applied to the VM.
+  const jobId = await createJob('tenant.resize', req.session.userId, 'tenant', req.params.id, { requestedVcpu, requestedRam, requestedStorage });
+  try {
+    const vm = await novaAgentRequest(`/v1/instances/${encodeURIComponent(tenant.vmId)}`, 'PATCH', {
+      vcpu: requestedVcpu,
+      memoryMb: Math.round(requestedRam * 1024),
+      diskGb: requestedStorage,
+    }, 120000);
+    tenant.vCpuAllocated = vm.vcpu;
+    tenant.vCpuMaxQuota = vm.vcpu;
+    tenant.ramGbAllocated = Math.round((vm.memoryMb / 1024) * 100) / 100;
+    tenant.ramGbMaxQuota = tenant.ramGbAllocated;
+    tenant.storageGbAllocated = vm.diskGb;
+    await pool.query(`UPDATE resources SET data = $2, updated_at = NOW() WHERE id = $1`, [req.params.id, tenant]);
+    await finishJob(jobId, 'succeeded', vm);
+    await syncNovaAgentInventory();
+    res.json({ id: result.rows[0].id, ...tenant, jobId });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Tenant resize failed';
+    await finishJob(jobId, 'failed', {}, message);
+    res.status(502).json({ error: message, jobId });
+  }
 });
 
 app.post('/api/clients/:id/action', requireAuth, async (req, res) => {
@@ -1412,7 +1483,12 @@ app.get('/api/containers/options', requireAuth, async (_req, res) => {
       available: Boolean(host.capabilities?.containers),
       runtime: host.capabilities?.containerRuntime || 'none',
       bases: [{ id: 'debian-13', name: 'Debian 13 Minimal' }],
-      networks: [{ id: 'private', name: 'Private namespace (isolated)' }],
+      networks: [
+        { id: 'private', name: 'Private namespace (isolated)' },
+        ...((await novaAgentRequest('/v1/networks').catch(() => [])) as any[])
+          .filter((network: any) => network.mode === 'bridge')
+          .map((network: any) => ({ id: network.id, name: `${network.name} (${network.cidr})` })),
+      ],
     });
   } catch (error) {
     res.status(502).json({ error: error instanceof Error ? error.message : 'Unable to read container options' });
@@ -1432,10 +1508,14 @@ app.post('/api/containers', requireAuth, async (req, res) => {
   const cpuLimit = Number(req.body?.cpuLimit || 1);
   const memoryMb = Number(req.body?.memoryMb || 1024);
   const base = String(req.body?.base || 'debian-13');
-  const jobId = await createJob('container.create', req.session.userId, 'container', null, { name, cpuLimit, memoryMb, base });
+  const networkId = String(req.body?.networkId || '').trim();
+  const ipAddress = String(req.body?.ipAddress || '').trim();
+  const jobId = await createJob('container.create', req.session.userId, 'container', null, { name, cpuLimit, memoryMb, base, networkId });
   try {
     const container = await novaAgentRequest('/v1/containers', 'POST', {
       name, cpuLimit, memoryMb, base, start: true,
+      networkId: networkId && networkId !== 'private' ? networkId : undefined,
+      ipAddress: ipAddress || undefined,
     }, 360000);
     await finishJob(jobId, 'succeeded', container);
     await syncNovaAgentInventory();
@@ -1461,6 +1541,18 @@ app.post('/api/containers/:id/action', requireAuth, async (req, res) => {
     res.json(container);
   } catch (error) {
     res.status(502).json({ error: error instanceof Error ? error.message : 'Container action failed' });
+  }
+});
+
+app.patch('/api/containers/:id', requireAuth, async (req, res) => {
+  try {
+    const container = await novaAgentRequest(
+      `/v1/containers/${encodeURIComponent(req.params.id)}`, 'PATCH',
+      { cpuLimit: req.body?.cpuLimit, memoryMb: req.body?.memoryMb }, 60000);
+    await syncNovaAgentInventory();
+    res.json(container);
+  } catch (error) {
+    res.status(502).json({ error: error instanceof Error ? error.message : 'Container resize failed' });
   }
 });
 
@@ -1511,6 +1603,8 @@ app.post('/api/compute/vms', requireAuth, async (req, res) => {
   const memoryMb = Number(req.body?.memoryMb || 4096);
   const diskGb = Number(req.body?.diskGb || 32);
   const bridge = String(req.body?.bridge || 'novabr0');
+  const networkId = String(req.body?.networkId || '').trim();
+  const ipAddress = String(req.body?.ipAddress || '').trim();
   const imageId = String(req.body?.imageId || req.body?.iso || '');
   const bootMode = String(req.body?.bootMode || 'image') === 'blank' ? 'blank' : 'image';
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(name)) return res.status(400).json({ error: 'A valid VM name is required' });
@@ -1524,6 +1618,8 @@ app.post('/api/compute/vms', requireAuth, async (req, res) => {
       memoryMb,
       diskGb,
       bridge,
+      networkId: networkId || undefined,
+      ipAddress: ipAddress || undefined,
       imageId: imageId || undefined,
       bootMode,
       start: bootMode === 'image',
@@ -1538,6 +1634,27 @@ app.post('/api/compute/vms', requireAuth, async (req, res) => {
     res.status(201).json({ success: true, jobId, ...vm });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'VM creation failed';
+    await finishJob(jobId, 'failed', {}, message);
+    res.status(502).json({ error: message, jobId });
+  }
+});
+
+app.patch('/api/compute/vms/:id', requireAuth, async (req, res) => {
+  const id = String(req.params.id || '');
+  const jobId = await createJob('compute.resize', req.session.userId, 'vm', id, {
+    vcpu: req.body?.vcpu ?? req.body?.cores, memoryMb: req.body?.memoryMb, diskGb: req.body?.diskGb,
+  });
+  try {
+    const vm = await novaAgentRequest(`/v1/instances/${encodeURIComponent(id)}`, 'PATCH', {
+      vcpu: req.body?.vcpu ?? req.body?.cores,
+      memoryMb: req.body?.memoryMb,
+      diskGb: req.body?.diskGb,
+    }, 120000);
+    await finishJob(jobId, 'succeeded', vm);
+    await syncNovaAgentInventory();
+    res.json({ success: true, jobId, ...vm });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'VM resize failed';
     await finishJob(jobId, 'failed', {}, message);
     res.status(502).json({ error: message, jobId });
   }
@@ -1682,7 +1799,8 @@ app.post('/api/compute/vms/:id/action', requireAuth, async (req, res) => {
     if (action === 'delete') {
       await novaAgentRequest(`/v1/instances/${encodeURIComponent(id)}`, 'DELETE');
     } else {
-      result = await novaAgentRequest(`/v1/instances/${encodeURIComponent(id)}/action`, 'POST', { action });
+      result = await novaAgentRequest(`/v1/instances/${encodeURIComponent(id)}/action`, 'POST', { action },
+        action === 'shutdown' ? 45000 : 30000);
     }
     await finishJob(jobId, 'succeeded', result);
     await syncNovaAgentInventory();
@@ -1981,6 +2099,58 @@ app.delete('/api/networking/vpcs/:id', requireAuth, async (req, res) => {
   }
 });
 
+app.get('/api/networking/vpcs/:id', requireAuth, async (req, res) => {
+  try {
+    res.json(await novaAgentRequest(`/v1/networks/${encodeURIComponent(req.params.id)}`));
+  } catch (error) {
+    res.status(502).json({ error: error instanceof Error ? error.message : 'Unable to load Nova network' });
+  }
+});
+
+app.post('/api/networking/vpcs/:id/allocations', requireAuth, async (req, res) => {
+  try {
+    const allocation = await novaAgentRequest(
+      `/v1/networks/${encodeURIComponent(req.params.id)}/allocations`, 'POST', {
+        ownerType: req.body?.ownerType, ownerId: req.body?.ownerId,
+        label: req.body?.label, ip: req.body?.ip,
+      });
+    await syncNovaAgentInventory();
+    res.status(201).json(allocation);
+  } catch (error) {
+    res.status(502).json({ error: error instanceof Error ? error.message : 'IP allocation failed' });
+  }
+});
+
+app.delete('/api/networking/vpcs/:id/allocations/:ip', requireAuth, async (req, res) => {
+  try {
+    await novaAgentRequest(
+      `/v1/networks/${encodeURIComponent(req.params.id)}/allocations/${encodeURIComponent(req.params.ip)}`,
+      'DELETE');
+    await syncNovaAgentInventory();
+    res.status(204).end();
+  } catch (error) {
+    res.status(502).json({ error: error instanceof Error ? error.message : 'IP release failed' });
+  }
+});
+
+app.put('/api/networking/vpcs/:id/firewall', requireAuth, async (req, res) => {
+  const jobId = await createJob('network.firewall', req.session.userId, 'network', req.params.id, {
+    ruleCount: Array.isArray(req.body?.rules) ? req.body.rules.length : 0,
+  });
+  try {
+    const result = await novaAgentRequest(
+      `/v1/networks/${encodeURIComponent(req.params.id)}/firewall`, 'PUT',
+      { rules: req.body?.rules }, 60000);
+    await finishJob(jobId, 'succeeded', result);
+    await syncNovaAgentInventory();
+    res.json({ ...result, jobId });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Firewall update failed';
+    await finishJob(jobId, 'failed', {}, message);
+    res.status(502).json({ error: message, jobId });
+  }
+});
+
 app.get('/api/storage/devices', requireAuth, async (_req, res) => {
   try {
     res.json(await novaAgentRequest('/v1/storage/devices'));
@@ -2039,6 +2209,37 @@ app.delete('/api/storage/volumes/:id', requireAuth, async (req, res) => {
     res.status(204).end();
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Volume deletion failed';
+    await finishJob(jobId, 'failed', {}, message);
+    res.status(502).json({ error: message, jobId });
+  }
+});
+
+app.post('/api/storage/volumes/:id/attach', requireAuth, async (req, res) => {
+  const jobId = await createJob('storage.volume.attach', req.session.userId, 'storage', req.params.id, { vmId: req.body?.vmId });
+  try {
+    const result = await novaAgentRequest(
+      `/v1/volumes/${encodeURIComponent(req.params.id)}/attach`, 'POST',
+      { vmId: req.body?.vmId }, 60000);
+    await finishJob(jobId, 'succeeded', result);
+    await syncNovaAgentInventory();
+    res.json({ ...result, jobId });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Volume attach failed';
+    await finishJob(jobId, 'failed', {}, message);
+    res.status(502).json({ error: message, jobId });
+  }
+});
+
+app.post('/api/storage/volumes/:id/detach', requireAuth, async (req, res) => {
+  const jobId = await createJob('storage.volume.detach', req.session.userId, 'storage', req.params.id, {});
+  try {
+    const result = await novaAgentRequest(
+      `/v1/volumes/${encodeURIComponent(req.params.id)}/detach`, 'POST', {}, 60000);
+    await finishJob(jobId, 'succeeded', result);
+    await syncNovaAgentInventory();
+    res.json({ ...result, jobId });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Volume detach failed';
     await finishJob(jobId, 'failed', {}, message);
     res.status(502).json({ error: message, jobId });
   }

@@ -74,6 +74,22 @@ PostgreSQL mailboxes the admin plane manages — opt-in by
 `NOVAMAIL_RELAY=1`, with STARTTLS and DKIM signing when the operator
 configures cert/key files, POP3/CalDAV/CardDAV not built. See [docs/NOVAMAIL.md](docs/NOVAMAIL.md).
 
+## Infrastructure depth (VM / container / network)
+
+Tenant networks reject overlapping or host-bit CIDRs, carry IPAM
+allocations (VM/container creation with `networkId` reserves an
+address, released on delete) and per-network firewall rules enforced
+via nftables on the tenant bridge when available — stored with an
+honest `applied: false` reason otherwise. Stopped VMs resize
+(vCPU/memory, disk grow-only) and attach/detach qcow2 volumes; tenant
+resource changes apply through the agent before the record updates.
+VM shutdown is a QMP guest powerdown with the outcome reported, reboot
+a QMP reset when running. Containers can attach to a tenant bridge and
+resize CPU/memory (live via systemd when running). Nova Horizon reads
+real infrastructure counts from the token-authenticated
+`GET /api/horizon/infra-summary`. No DHCP server, hot-plug, live
+resize/migration or floating IPs yet. See [docs/INFRA.md](docs/INFRA.md).
+
 ## Nova Sites WOPI host
 
 Nova Sites documents can be co-edited through a real WOPI host

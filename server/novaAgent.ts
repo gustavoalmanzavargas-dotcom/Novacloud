@@ -6,6 +6,20 @@ import crypto from 'crypto';
 import { spawnSync } from 'child_process';
 import http from 'http';
 import https from 'https';
+import net from 'net';
+import {
+  allocateIp, cidrsOverlap, evaluateVolumeAttach, parseCidr, parseQmpReply,
+  qmpCapabilitiesLine, qmpCommandLine, renderNftables, validateContainerResize,
+  validateFirewallRule, validateVmResize, type FirewallRule,
+} from './infraCore';
+
+type IpAllocation = {
+  ip: string;
+  ownerType: 'vm' | 'container' | 'manual';
+  ownerId: string;
+  label: string;
+  createdAt: string;
+};
 
 type NovaNetwork = {
   id: string;
@@ -15,6 +29,9 @@ type NovaNetwork = {
   bridge: string;
   mode: 'bridge' | 'user';
   nat: boolean;
+  allocations?: IpAllocation[];
+  firewallRules?: FirewallRule[];
+  firewallApplied?: { applied: boolean; detail: string; at: string };
   createdAt: string;
   updatedAt: string;
 };
@@ -47,7 +64,10 @@ type NovaContainer = {
   unit: string;
   cpuLimit: number;
   memoryMb: number;
-  networkMode: 'private';
+  networkMode: 'private' | 'bridge';
+  bridge?: string;
+  networkId?: string;
+  ipAddress?: string;
   status: 'Running' | 'Stopped' | 'Failed' | 'Creating';
   createdAt: string;
   updatedAt: string;
@@ -83,6 +103,9 @@ type InstanceState = {
   acceleration: 'kvm' | 'tcg';
   bootMode: 'image' | 'blank';
   imageId?: string;
+  networkId?: string;
+  ipAddress?: string;
+  attachedVolumeIds?: string[];
   vncDisplay: number;
   vncPort: number;
   createdAt: string;
@@ -160,25 +183,6 @@ function listJson<T>(dir: string): T[] {
       try { return readJson<T>(path.join(dir, name)); } catch { return null; }
     })
     .filter(Boolean) as T[];
-}
-
-function parseIpv4Cidr(cidr: string) {
-  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\/(\d|[12]\d|3[0-2])$/.exec(cidr);
-  if (!match) throw new Error('Invalid IPv4 CIDR');
-  const octets = match.slice(1, 5).map(Number);
-  if (octets.some((value) => value < 0 || value > 255)) throw new Error('Invalid IPv4 CIDR');
-  const prefix = Number(match[5]);
-  const value = (((octets[0] << 24) >>> 0) + (octets[1] << 16) + (octets[2] << 8) + octets[3]) >>> 0;
-  const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
-  const network = value & mask;
-  const gateway = (network + 1) >>> 0;
-  const toIp = (number: number) => [
-    (number >>> 24) & 255,
-    (number >>> 16) & 255,
-    (number >>> 8) & 255,
-    number & 255,
-  ].join('.');
-  return { prefix, network: toIp(network), gateway: toIp(gateway) };
 }
 
 function ensureNatRule(cidr: string) {
@@ -329,6 +333,15 @@ function startInstance(instance: InstanceState) {
     );
   }
 
+  for (const volumeId of instance.attachedVolumeIds || []) {
+    try {
+      const volume = readJson<NovaVolume>(jsonFile(volumesDir, volumeId));
+      if (fs.existsSync(volume.path)) {
+        args.push('-drive', `file=${volume.path},if=virtio,format=qcow2,cache=none`);
+      }
+    } catch { /* missing volume record: boot disk still starts; attach state stays visible via API */ }
+  }
+
   if (instance.imagePath && fs.existsSync(instance.imagePath) && /\.iso$/i.test(instance.imagePath)) {
     args.push('-drive', `file=${instance.imagePath},media=cdrom,readonly=on`, '-boot', 'order=d');
   }
@@ -376,6 +389,63 @@ function stopInstance(instance: InstanceState) {
   instance.status = 'Stopped';
   saveInstance(instance);
   return currentState(instance);
+}
+
+function qmpCommand(instance: InstanceState, command: 'system_powerdown' | 'system_reset'): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection(instance.qmpSocket);
+    let buffer = '';
+    let stage: 'greeting' | 'capabilities' | 'command' = 'greeting';
+    const timer = setTimeout(() => { socket.destroy(); reject(new Error('QMP timed out')); }, 5000);
+    const fail = (error: Error) => { clearTimeout(timer); socket.destroy(); reject(error); };
+    socket.on('error', fail);
+    socket.on('data', (chunk) => {
+      buffer += chunk.toString('utf8');
+      if (stage === 'greeting') {
+        if (!buffer.includes('\n')) return;
+        buffer = buffer.slice(buffer.indexOf('\n') + 1);
+        stage = 'capabilities';
+        socket.write(qmpCapabilitiesLine());
+        return;
+      }
+      const reply = parseQmpReply(buffer);
+      if (!reply.done) return;
+      buffer = reply.rest;
+      if (!reply.ok) return fail(new Error(reply.error || 'QMP command failed'));
+      if (stage === 'capabilities') {
+        stage = 'command';
+        socket.write(qmpCommandLine(command));
+        return;
+      }
+      clearTimeout(timer);
+      socket.end();
+      resolve();
+    });
+  });
+}
+
+async function gracefulShutdownInstance(instance: InstanceState) {
+  const pid = pidFor(instance);
+  if (!pid) return { ...stopInstance(instance), shutdownMode: 'already-stopped' as const };
+  try {
+    await qmpCommand(instance, 'system_powerdown');
+  } catch {
+    return { ...stopInstance(instance), shutdownMode: 'forced-no-qmp' as const };
+  }
+  const until = Date.now() + 20000;
+  while (Date.now() < until) {
+    if (!pidFor(instance)) break;
+    spawnSync('sleep', ['0.25']);
+  }
+  if (pidFor(instance)) {
+    return { ...stopInstance(instance), shutdownMode: 'forced-after-powerdown-timeout' as const };
+  }
+  if (instance.networkMode === 'bridge') destroyTap(instance);
+  try { fs.unlinkSync(instance.pidFile); } catch {}
+  try { fs.unlinkSync(instance.qmpSocket); } catch {}
+  instance.status = 'Stopped';
+  saveInstance(instance);
+  return { ...currentState(instance), shutdownMode: 'guest-powerdown' as const };
 }
 
 type NovaBlockDevice = {
@@ -523,6 +593,73 @@ function download(urlText: string, destination: string): Promise<void> {
   });
 }
 
+function networkFile(id: string) {
+  return jsonFile(networksDir, id);
+}
+
+function readNetwork(id: string): NovaNetwork {
+  const network = readJson<NovaNetwork>(networkFile(id));
+  network.allocations = network.allocations || [];
+  network.firewallRules = network.firewallRules || [];
+  return network;
+}
+
+function saveNetwork(network: NovaNetwork) {
+  network.updatedAt = new Date().toISOString();
+  saveJson(networkFile(network.id), network);
+}
+
+function allocateForOwner(network: NovaNetwork, ownerType: IpAllocation['ownerType'], ownerId: string, label: string, requested?: string) {
+  const existing = (network.allocations || []).find((item) => item.ownerId === ownerId && item.ownerType === ownerType);
+  if (existing && (!requested || existing.ip === requested)) return existing;
+  if (existing) releaseAllocation(network, existing.ip);
+  const ip = allocateIp(network.cidr, (network.allocations || []).map((item) => item.ip), requested);
+  const allocation: IpAllocation = { ip, ownerType, ownerId, label, createdAt: new Date().toISOString() };
+  network.allocations = [...(network.allocations || []), allocation];
+  saveNetwork(network);
+  return allocation;
+}
+
+function releaseAllocation(network: NovaNetwork, ip: string) {
+  const before = (network.allocations || []).length;
+  network.allocations = (network.allocations || []).filter((item) => item.ip !== ip);
+  if (network.allocations.length !== before) saveNetwork(network);
+  return network.allocations.length !== before;
+}
+
+function releaseOwnerAllocations(ownerId: string) {
+  for (const network of listJson<NovaNetwork>(networksDir)) {
+    const allocations = network.allocations || [];
+    if (allocations.some((item) => item.ownerId === ownerId)) {
+      network.allocations = allocations.filter((item) => item.ownerId !== ownerId);
+      saveNetwork(network);
+    }
+  }
+}
+
+function applyFirewall(network: NovaNetwork) {
+  const rules = network.firewallRules || [];
+  if (network.mode !== 'bridge' || network.bridge === 'user') {
+    return { applied: false, detail: 'Rules are stored but not enforced: this network has no Linux bridge (QEMU user NAT mode).', at: new Date().toISOString() };
+  }
+  if (!commandExists('nft')) {
+    return { applied: false, detail: 'Rules are stored but not enforced: nftables (nft) is not installed on this host.', at: new Date().toISOString() };
+  }
+  const rulesetPath = path.join(stateDir, `nft-${network.id}.nft`);
+  fs.writeFileSync(rulesetPath, renderNftables(network.bridge, rules), { mode: 0o600 });
+  const check = spawnSync('nft', ['-c', '-f', rulesetPath], { encoding: 'utf8', timeout: 15000 });
+  if (check.status !== 0) {
+    return { applied: false, detail: `nftables rejected the ruleset: ${(check.stderr || check.stdout || 'check failed').trim()}`, at: new Date().toISOString() };
+  }
+  // Replace any previous table for this bridge, then load the new one.
+  spawnSync('nft', ['delete', 'table', 'inet', `nova_fw_${network.bridge.replace(/[^A-Za-z0-9_]/g, '_')}`], { stdio: 'ignore' });
+  const load = spawnSync('nft', ['-f', rulesetPath], { encoding: 'utf8', timeout: 15000 });
+  if (load.status !== 0) {
+    return { applied: false, detail: `nftables load failed: ${(load.stderr || load.stdout || 'load failed').trim()}`, at: new Date().toISOString() };
+  }
+  return { applied: true, detail: `${rules.length} rule(s) enforced on bridge ${network.bridge} via nftables (explicit rules only, chain policy accept).`, at: new Date().toISOString() };
+}
+
 app.get('/v1/health', (_req, res) => res.json({ status: 'ok', service: 'nova-agent', version: '0.1.0' }));
 app.get('/v1/host', (_req, res) => res.json(hostFacts()));
 
@@ -542,12 +679,15 @@ app.get('/v1/storage/devices', (_req, res) => {
 app.get('/v1/instances', (_req, res) => res.json(listInstances()));
 
 app.post('/v1/instances', (req, res) => {
+  let createdId = '';
   try {
     const name = String(req.body?.name || '').trim();
     const vcpu = Number(req.body?.vcpu || 2);
     const memoryMb = Number(req.body?.memoryMb || 4096);
     const diskGb = Number(req.body?.diskGb || 32);
-    const bridge = String(req.body?.bridge || defaultBridge).trim();
+    let bridge = String(req.body?.bridge || defaultBridge).trim();
+    const networkId = String(req.body?.networkId || '').trim();
+    const requestedIp = String(req.body?.ipAddress || '').trim() || undefined;
     const imageId = String(req.body?.imageId || '').trim();
     const bootMode = String(req.body?.bootMode || 'image') === 'blank' ? 'blank' : 'image';
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(name)) return res.status(400).json({ error: 'A valid instance name is required' });
@@ -555,16 +695,26 @@ app.post('/v1/instances', (req, res) => {
       return res.status(400).json({ error: 'Instance resources are outside allowed limits' });
     }
     if (!/^[A-Za-z0-9_.:-]{1,32}$/.test(bridge)) return res.status(400).json({ error: 'Invalid bridge name' });
-    const resolvedBridge = spawnSync('ip', ['link', 'show', bridge], { stdio: 'ignore' }).status === 0 ? bridge : 'user';
+    let resolvedBridge = spawnSync('ip', ['link', 'show', bridge], { stdio: 'ignore' }).status === 0 ? bridge : 'user';
 
     if (bootMode === 'image' && !imageId) {
       return res.status(400).json({ error: 'Select a Nova image before creating this VM' });
     }
 
     const id = crypto.randomUUID();
+    createdId = id;
+    let ipAddress: string | undefined;
+    if (networkId) {
+      const network = readNetwork(networkId);
+      bridge = network.bridge;
+      ipAddress = allocateForOwner(network, 'vm', id, name, requestedIp).ip;
+    }
     const diskPath = path.join(disksDir, `${id}.qcow2`);
     const imagePath = imageId ? path.join(imagesDir, safeFilename(imageId)) : undefined;
     if (imagePath && !fs.existsSync(imagePath)) return res.status(400).json({ error: 'Selected image does not exist on this Nova host' });
+    if (networkId) {
+      resolvedBridge = spawnSync('ip', ['link', 'show', bridge], { stdio: 'ignore' }).status === 0 ? bridge : 'user';
+    }
     const vncDisplay = nextVncDisplay();
     const vncPort = 5900 + vncDisplay;
 
@@ -585,6 +735,9 @@ app.post('/v1/instances', (req, res) => {
       imagePath,
       imageId: imageId || undefined,
       bootMode,
+      networkId: networkId || undefined,
+      ipAddress,
+      attachedVolumeIds: [],
       vncDisplay,
       vncPort,
       bridge: resolvedBridge,
@@ -602,7 +755,28 @@ app.post('/v1/instances', (req, res) => {
     const shouldStart = bootMode === 'image' && req.body?.start !== false;
     res.status(201).json(shouldStart ? startInstance(instance) : currentState(instance));
   } catch (error) {
+    if (createdId) releaseOwnerAllocations(createdId);
     res.status(500).json({ error: error instanceof Error ? error.message : 'Instance creation failed' });
+  }
+});
+
+app.patch('/v1/instances/:id', (req, res) => {
+  try {
+    const instance = readInstance(req.params.id);
+    if (pidFor(instance)) {
+      return res.status(409).json({ error: 'Stop the VM before resizing it (live resize is not built yet)' });
+    }
+    const size = validateVmResize(instance, req.body || {});
+    if (size.diskGrowGb > 0) {
+      run('qemu-img', ['resize', instance.diskPath, `${size.diskGb}G`]);
+    }
+    instance.vcpu = size.vcpu;
+    instance.memoryMb = size.memoryMb;
+    instance.diskGb = size.diskGb;
+    saveInstance(instance);
+    res.json(currentState(instance));
+  } catch (error) {
+    res.status(400).json({ error: error instanceof Error ? error.message : 'VM resize failed' });
   }
 });
 
@@ -624,15 +798,22 @@ app.get('/v1/instances/:id/console', (req, res) => {
   }
 });
 
-app.post('/v1/instances/:id/action', (req, res) => {
+app.post('/v1/instances/:id/action', async (req, res) => {
   try {
     const instance = readInstance(req.params.id);
     const action = String(req.body?.action || '');
     if (action === 'start') return res.json(startInstance(instance));
-    if (action === 'stop' || action === 'shutdown') return res.json(stopInstance(instance));
+    if (action === 'stop') return res.json(stopInstance(instance));
+    if (action === 'shutdown') return res.json(await gracefulShutdownInstance(instance));
     if (action === 'reboot') {
+      if (pidFor(instance)) {
+        try {
+          await qmpCommand(instance, 'system_reset');
+          return res.json({ ...currentState(instance), rebootMode: 'guest-reset' });
+        } catch { /* fall through to hard restart */ }
+      }
       stopInstance(instance);
-      return res.json(startInstance(instance));
+      return res.json({ ...startInstance(instance), rebootMode: 'hard-restart' });
     }
     return res.status(400).json({ error: 'Unsupported instance action' });
   } catch (error) {
@@ -644,6 +825,18 @@ app.delete('/v1/instances/:id', (req, res) => {
   try {
     const instance = readInstance(req.params.id);
     stopInstance(instance);
+    releaseOwnerAllocations(instance.id);
+    for (const volumeId of instance.attachedVolumeIds || []) {
+      try {
+        const volume = readJson<NovaVolume>(jsonFile(volumesDir, volumeId));
+        if (volume.attachedTo === instance.id) {
+          volume.attachedTo = null;
+          volume.status = 'Available';
+          volume.updatedAt = new Date().toISOString();
+          saveJson(jsonFile(volumesDir, volumeId), volume);
+        }
+      } catch {}
+    }
     if (req.query.keepDisk !== 'true') {
       try { fs.unlinkSync(instance.diskPath); } catch {}
     }
@@ -678,7 +871,9 @@ function startContainer(container: NovaContainer) {
     '--quiet',
     '--machine', container.machine,
     '--directory', container.rootfs,
-    '--private-network',
+    ...(container.networkMode === 'bridge' && container.bridge
+      ? [`--network-bridge=${container.bridge}`]
+      : ['--private-network']),
     '--boot',
     '--register=yes',
   ], { encoding: 'utf8', timeout: 30000 });
@@ -719,6 +914,8 @@ app.post('/v1/containers', (req, res) => {
     const name = String(req.body?.name || '').trim();
     const cpuLimit = Number(req.body?.cpuLimit || 1);
     const memoryMb = Number(req.body?.memoryMb || 1024);
+    const networkId = String(req.body?.networkId || '').trim();
+    const requestedIp = String(req.body?.ipAddress || '').trim() || undefined;
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(name)) return res.status(400).json({ error: 'A valid container name is required' });
     if (!Number.isInteger(cpuLimit) || cpuLimit < 1 || cpuLimit > 64) return res.status(400).json({ error: 'Container CPU limit must be between 1 and 64' });
     if (!Number.isInteger(memoryMb) || memoryMb < 256 || memoryMb > 262144) return res.status(400).json({ error: 'Container memory must be between 256 and 262144 MiB' });
@@ -744,6 +941,16 @@ app.post('/v1/containers', (req, res) => {
     fs.writeFileSync(path.join(rootfs, 'etc', 'hostname'), `${name}\n`);
     try { fs.copyFileSync('/etc/resolv.conf', path.join(rootfs, 'etc', 'resolv.conf')); } catch {}
 
+    let bridge: string | undefined;
+    let ipAddress: string | undefined;
+    if (networkId) {
+      const network = readNetwork(networkId);
+      if (network.mode !== 'bridge' || network.bridge === 'user') {
+        throw new Error('That network has no Linux bridge to attach a container to (QEMU user NAT mode)');
+      }
+      bridge = network.bridge;
+      ipAddress = allocateForOwner(network, 'container', id, name, requestedIp).ip;
+    }
     const container: NovaContainer = {
       id,
       name,
@@ -753,7 +960,10 @@ app.post('/v1/containers', (req, res) => {
       unit: `nova-ct-${id.replace(/-/g, '').slice(0, 16)}.service`,
       cpuLimit,
       memoryMb,
-      networkMode: 'private',
+      networkMode: networkId ? 'bridge' : 'private',
+      bridge,
+      networkId: networkId || undefined,
+      ipAddress,
       status: 'Stopped',
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
@@ -762,6 +972,7 @@ app.post('/v1/containers', (req, res) => {
     const shouldStart = req.body?.start !== false;
     res.status(201).json(shouldStart ? startContainer(container) : containerState(container));
   } catch (error) {
+    if (!fs.existsSync(containerFile(id))) releaseOwnerAllocations(id);
     if (rootfs && !fs.existsSync(containerFile(id))) {
       try { fs.rmSync(rootfs, { recursive: true, force: true }); } catch {}
     }
@@ -782,6 +993,29 @@ app.post('/v1/containers/:id/action', (req, res) => {
     return res.status(400).json({ error: 'Unsupported container action' });
   } catch (error) {
     res.status(500).json({ error: error instanceof Error ? error.message : 'Container action failed' });
+  }
+});
+
+app.patch('/v1/containers/:id', (req, res) => {
+  try {
+    const container = readJson<NovaContainer>(containerFile(req.params.id));
+    const size = validateContainerResize(container, req.body || {});
+    container.cpuLimit = size.cpuLimit;
+    container.memoryMb = size.memoryMb;
+    container.updatedAt = new Date().toISOString();
+    saveJson(containerFile(container.id), container);
+    let appliedLive = false;
+    if (containerState(container).status === 'Running') {
+      const result = spawnSync('systemctl', [
+        'set-property', '--runtime', container.unit,
+        `MemoryMax=${container.memoryMb}M`,
+        `CPUQuota=${Math.max(1, container.cpuLimit) * 100}%`,
+      ], { encoding: 'utf8', timeout: 15000 });
+      appliedLive = result.status === 0;
+    }
+    res.json({ ...containerState(container), appliedLive });
+  } catch (error) {
+    res.status(400).json({ error: error instanceof Error ? error.message : 'Container resize failed' });
   }
 });
 
@@ -815,6 +1049,7 @@ app.delete('/v1/containers/:id', (req, res) => {
   try {
     const container = readJson<NovaContainer>(containerFile(req.params.id));
     stopContainer(container);
+    releaseOwnerAllocations(container.id);
     fs.rmSync(container.rootfs, { recursive: true, force: true });
     fs.unlinkSync(containerFile(container.id));
     res.status(204).end();
@@ -936,7 +1171,71 @@ app.post('/v1/instances/:id/snapshots/:name/rollback', (req, res) => {
 });
 
 app.get('/v1/networks', (_req, res) => {
-  res.json(listJson<NovaNetwork>(networksDir));
+  res.json(listJson<NovaNetwork>(networksDir).map((network) => ({
+    ...network,
+    allocations: network.allocations || [],
+    firewallRules: network.firewallRules || [],
+  })));
+});
+
+app.get('/v1/networks/:id', (req, res) => {
+  try {
+    res.json(readNetwork(req.params.id));
+  } catch (error) {
+    res.status(404).json({ error: error instanceof Error ? error.message : 'Network not found' });
+  }
+});
+
+app.post('/v1/networks/:id/allocations', (req, res) => {
+  try {
+    const network = readNetwork(req.params.id);
+    const ownerType = String(req.body?.ownerType || 'manual');
+    if (!['vm', 'container', 'manual'].includes(ownerType)) {
+      return res.status(400).json({ error: 'ownerType must be vm, container or manual' });
+    }
+    const ownerId = String(req.body?.ownerId || crypto.randomUUID()).trim();
+    const label = String(req.body?.label || '').trim().slice(0, 80);
+    const requested = String(req.body?.ip || '').trim() || undefined;
+    const allocation = allocateForOwner(
+      network, ownerType as IpAllocation['ownerType'], ownerId, label, requested);
+    res.status(201).json({ networkId: network.id, cidr: network.cidr, ...allocation });
+  } catch (error) {
+    res.status(409).json({ error: error instanceof Error ? error.message : 'IP allocation failed' });
+  }
+});
+
+app.delete('/v1/networks/:id/allocations/:ip', (req, res) => {
+  try {
+    const network = readNetwork(req.params.id);
+    if (!releaseAllocation(network, req.params.ip)) {
+      return res.status(404).json({ error: 'That address is not allocated in this network' });
+    }
+    res.status(204).end();
+  } catch (error) {
+    res.status(404).json({ error: error instanceof Error ? error.message : 'Network not found' });
+  }
+});
+
+app.put('/v1/networks/:id/firewall', (req, res) => {
+  try {
+    const network = readNetwork(req.params.id);
+    const input = Array.isArray(req.body?.rules) ? req.body.rules : null;
+    if (!input) return res.status(400).json({ error: 'Send { rules: [...] }' });
+    if (input.length > 100) return res.status(400).json({ error: 'At most 100 firewall rules per network' });
+    const rules = input.map((rule: any, index: number) =>
+      validateFirewallRule(rule, `rule-${index + 1}`));
+    const ids = new Set(rules.map((rule) => rule.id));
+    if (ids.size !== rules.length) return res.status(400).json({ error: 'Firewall rule ids must be unique' });
+    network.firewallRules = rules;
+    network.firewallApplied = applyFirewall(network);
+    saveNetwork(network);
+    res.json({
+      networkId: network.id, bridge: network.bridge, mode: network.mode,
+      rules: network.firewallRules, firewallApplied: network.firewallApplied,
+    });
+  } catch (error) {
+    res.status(400).json({ error: error instanceof Error ? error.message : 'Firewall update failed' });
+  }
 });
 
 app.post('/v1/networks', (req, res) => {
@@ -945,9 +1244,20 @@ app.post('/v1/networks', (req, res) => {
     const cidr = String(req.body?.cidr || '').trim();
     const nat = req.body?.nat !== false;
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(name)) return res.status(400).json({ error: 'A valid network name is required' });
-    const parsed = parseIpv4Cidr(cidr);
-    if (listJson<NovaNetwork>(networksDir).some((item) => item.name === name || item.cidr === cidr)) {
-      return res.status(409).json({ error: 'A network with that name or CIDR already exists' });
+    const parsedCidr = parseCidr(cidr);
+    if (parsedCidr.normalized) {
+      return res.status(400).json({ error: `CIDR has host bits set; use the network address ${parsedCidr.cidr}` });
+    }
+    const parsed = { prefix: parsedCidr.prefix, network: parsedCidr.network, gateway: parsedCidr.gateway };
+    const existingNetworks = listJson<NovaNetwork>(networksDir);
+    if (existingNetworks.some((item) => item.name === name)) {
+      return res.status(409).json({ error: 'A network with that name already exists' });
+    }
+    const overlapping = existingNetworks.find((item) => {
+      try { return cidrsOverlap(item.cidr, parsedCidr.cidr); } catch { return item.cidr === cidr; }
+    });
+    if (overlapping) {
+      return res.status(409).json({ error: `CIDR ${parsedCidr.cidr} overlaps existing network ${overlapping.name} (${overlapping.cidr})` });
     }
 
     const id = crypto.randomUUID();
@@ -971,7 +1281,9 @@ app.post('/v1/networks', (req, res) => {
     }
 
     const network: NovaNetwork = {
-      id, name, cidr, gateway: parsed.gateway, bridge, mode, nat,
+      id, name, cidr: parsedCidr.cidr, gateway: parsed.gateway, bridge, mode, nat,
+      allocations: [],
+      firewallRules: [],
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
@@ -986,8 +1298,15 @@ app.delete('/v1/networks/:id', (req, res) => {
   try {
     const target = jsonFile(networksDir, req.params.id);
     const network = readJson<NovaNetwork>(target);
-    const inUse = listInstances().some((instance) => instance.bridge === network.bridge);
+    const inUse = listInstances().some((instance) => instance.bridge === network.bridge)
+      || listJson<NovaContainer>(containersDir).some((container) => container.bridge === network.bridge);
     if (inUse) return res.status(409).json({ error: 'Network is attached to one or more running or configured instances' });
+    if ((network.allocations || []).length) {
+      return res.status(409).json({ error: 'Network still has IP allocations; release them before deleting it' });
+    }
+    if (commandExists('nft') && network.bridge !== 'user') {
+      spawnSync('nft', ['delete', 'table', 'inet', `nova_fw_${network.bridge.replace(/[^A-Za-z0-9_]/g, '_')}`], { stdio: 'ignore' });
+    }
     if (network.mode === 'bridge' && network.bridge !== 'user') {
       spawnSync('ip', ['link', 'del', network.bridge], { stdio: 'ignore' });
     }
@@ -1055,6 +1374,51 @@ app.delete('/v1/volumes/:id', (req, res) => {
     res.status(204).end();
   } catch (error) {
     res.status(500).json({ error: error instanceof Error ? error.message : 'Volume deletion failed' });
+  }
+});
+
+app.post('/v1/volumes/:id/attach', (req, res) => {
+  try {
+    const volume = readJson<NovaVolume>(jsonFile(volumesDir, req.params.id));
+    const vmId = String(req.body?.vmId || '').trim();
+    const instance = readInstance(vmId);
+    const verdict = evaluateVolumeAttach({
+      volumeAttachedTo: volume.attachedTo,
+      vmId: instance.id,
+      vmRunning: Boolean(pidFor(instance)),
+      alreadyAttachedIds: instance.attachedVolumeIds || [],
+      volumeId: volume.id,
+    });
+    if (!verdict.ok) return res.status(verdict.status).json({ error: verdict.error });
+    instance.attachedVolumeIds = [...new Set([...(instance.attachedVolumeIds || []), volume.id])];
+    saveInstance(instance);
+    volume.attachedTo = instance.id;
+    volume.status = 'In-Use';
+    volume.updatedAt = new Date().toISOString();
+    saveJson(jsonFile(volumesDir, volume.id), volume);
+    res.json({ volume, vm: currentState(instance) });
+  } catch (error) {
+    res.status(400).json({ error: error instanceof Error ? error.message : 'Volume attach failed' });
+  }
+});
+
+app.post('/v1/volumes/:id/detach', (req, res) => {
+  try {
+    const volume = readJson<NovaVolume>(jsonFile(volumesDir, req.params.id));
+    if (!volume.attachedTo) return res.json({ volume, detached: false });
+    const instance = readInstance(volume.attachedTo);
+    if (pidFor(instance)) {
+      return res.status(409).json({ error: 'Stop the VM before detaching volumes (hot-plug is not built yet)' });
+    }
+    instance.attachedVolumeIds = (instance.attachedVolumeIds || []).filter((id) => id !== volume.id);
+    saveInstance(instance);
+    volume.attachedTo = null;
+    volume.status = 'Available';
+    volume.updatedAt = new Date().toISOString();
+    saveJson(jsonFile(volumesDir, volume.id), volume);
+    res.json({ volume, detached: true, vm: currentState(instance) });
+  } catch (error) {
+    res.status(400).json({ error: error instanceof Error ? error.message : 'Volume detach failed' });
   }
 });
 
