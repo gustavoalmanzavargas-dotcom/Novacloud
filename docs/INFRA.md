@@ -1,0 +1,89 @@
+# NovaCloud infrastructure depth (VM / container / network)
+
+NovaCloud is the AWS-equivalent infrastructure layer: VMs (KVM/QEMU),
+containers (systemd-nspawn), tenant networks (Linux bridge + NAT),
+volumes (qcow2), managed databases and NovaGate identity. Nova Horizon
+is the separate suite entrance running on top of it — never a page in
+this console.
+
+## Networks: CIDR, IPAM, firewall
+
+- `POST /api/networking/vpcs` creates a tenant network. The CIDR must be
+  the network address (`10.200.20.0/24`, not `.77/24`), prefix /8–/30,
+  and must not overlap an existing Nova network — overlaps are rejected
+  with the conflicting network named.
+- IPAM allocations live on the network record:
+  `POST /api/networking/vpcs/:id/allocations`
+  (`{ownerType: vm|container|manual, ownerId, label, ip?}`) reserves the
+  lowest free address or a requested one; the gateway (network+1),
+  network and broadcast addresses are never allocated.
+  `DELETE /api/networking/vpcs/:id/allocations/:ip` releases one.
+  A network with live allocations or attached VMs/containers cannot be
+  deleted.
+- VM and container creation accept `networkId` (+ optional `ipAddress`)
+  and allocate automatically; deleting the VM/container releases the
+  address. The allocation is a reservation record: guests still need
+  DHCP or static configuration inside the guest to use the address —
+  Nova does not run a DHCP server yet, and says so here rather than
+  pretending the address is live in the guest.
+- Per-network firewall (security group):
+  `PUT /api/networking/vpcs/:id/firewall` with `{rules: [...]}` — each
+  rule is `{direction: ingress|egress, protocol: tcp|udp|icmp|any,
+  portFrom, portTo, cidr, action: accept|drop, description}` (max 100).
+  Rules render to an nftables table for the tenant bridge and are
+  applied with `nft -c` check then load. Only explicit rules are
+  enforced (chain policy accept), so an empty rule set changes nothing.
+  When the network has no bridge (QEMU user NAT) or `nft` is missing,
+  rules are stored and the response says `applied: false` with the
+  reason — never a silent success.
+
+## VMs: resize, volumes, graceful power
+
+- `PATCH /api/compute/vms/:id` resizes a **stopped** VM
+  (`{vcpu, memoryMb, diskGb}`); disk grows only, via `qemu-img resize`.
+  Tenant resource changes (`PATCH /api/clients/:id/resources`) now apply
+  through the same agent path and update the tenant record only after
+  the agent confirms.
+- `POST /api/storage/volumes/:id/attach` (`{vmId}`) /
+  `POST /api/storage/volumes/:id/detach` attach qcow2 volumes as extra
+  virtio drives on next boot. Attach/detach require a stopped VM
+  (hot-plug is not built); deleting a VM detaches its volumes without
+  deleting them.
+- VM `shutdown` asks the guest to power down over QMP
+  (`system_powerdown`, 20 s wait) and reports `shutdownMode`:
+  `guest-powerdown`, or honestly `forced-*` when QMP is unavailable or
+  the guest ignores it. `stop` stays the hard power-off. `reboot` uses
+  QMP `system_reset` when the guest is running, else a hard restart,
+  reported as `rebootMode`.
+
+## Containers: bridge networking, resize
+
+- Container creation accepts `networkId` to attach to a tenant bridge
+  (`systemd-nspawn --network-bridge`) with an IPAM reservation, instead
+  of the default private namespace. As with VMs, the address is a
+  reservation until the container configures it (no DHCP server yet).
+- `PATCH /api/containers/:id` updates CPU/memory limits; on a running
+  container the new limits are applied live with
+  `systemctl set-property --runtime` and the response reports
+  `appliedLive`.
+
+## Nova Horizon link
+
+`GET /api/horizon/infra-summary` returns real infrastructure counts
+(hosts/hostsOnline, VMs, containers, networks, volumes, tenants) to the
+separate Nova Horizon instance. It is bearer-token authenticated with
+`NOVACLOUD_HORIZON_TOKEN` (set the same value as `NOVACLOUD_STATUS_TOKEN`
+in Horizon) and answers 501 until configured. Counts only — it grants
+no console access.
+
+## Honest limits
+
+- Single compute host model: no live migration, no multi-host
+  scheduling, no hot-plug, no live resize, no DHCP server, no floating
+  IPs, no load balancer yet.
+- Firewall enforcement needs a real bridge + nftables on the host and
+  root-equivalent agent privileges; user-NAT networks store rules only.
+- Real-host proof (KVM guest powerdown, nft enforcement, nspawn bridge)
+  still needs Gustavo's container/host test; the pure logic
+  (`server/infraCore.ts`) is unit-tested, the host primitives are not
+  claimed proven from CI alone.
