@@ -14,10 +14,12 @@ an outbound MX relay queue, all over PostgreSQL (`mail_folders`,
 | `NOVAMAIL_SMTP_PORT` | SMTP receive (e.g. 25, or 2525 unprivileged) | Local recipients only (mailbox/alias/list, lists expanded loop-safe); unknown local recipient → 550; relay to external domains denied |
 | `NOVAMAIL_SUBMISSION_PORT` | SMTP submission (e.g. 587, or 1587) | AUTH LOGIN/PLAIN required; MAIL FROM must be the authenticated mailbox or one of its aliases (553 otherwise); local mail delivers, external mail queues; a copy is filed in Sent |
 | `NOVAMAIL_IMAP_PORT` | IMAP4rev1 (e.g. 143, or 1143) | LOGIN with mailbox address (or alias/UPN/email) + the owning directory user's password |
+| `NOVAMAIL_POP3_PORT` | POP3 (e.g. 110, or 1110 unprivileged) | USER/PASS with the same mailbox login; INBOX only; DELE applies only on QUIT |
+| `NOVAMAIL_POP3S_PORT` | POP3 over implicit TLS (e.g. 995, or 4995) | Same PEM requirement as IMAPS |
 | `NOVAMAIL_RELAY=1` | Outbound relay worker | Every minute, delivers queued mail to each recipient domain's MX hosts (implicit-MX fallback); 4xx/connection failures requeue with backoff, 5xx or 10 attempts → failed |
 | `NOVAMAIL_HOSTNAME` | SMTP greeting / EHLO name | Default `novamail.local` |
 | `NOVAMAIL_MAX_MESSAGE_BYTES` | Size cap | Default 25 MiB; advertised in EHLO SIZE, enforced on DATA/APPEND |
-| `NOVAMAIL_TLS_CERT_FILE` + `NOVAMAIL_TLS_KEY_FILE` | STARTTLS | PEM pair; STARTTLS advertised on SMTP, submission and IMAP. Submission AUTH and IMAP LOGIN then require TLS first (AUTH not advertised pre-TLS; IMAP advertises LOGINDISABLED). Without the files, listeners are plain text and the status API says so |
+| `NOVAMAIL_TLS_CERT_FILE` + `NOVAMAIL_TLS_KEY_FILE` | STARTTLS | PEM pair; STARTTLS advertised on SMTP, submission and IMAP, STLS on POP3. Submission AUTH, IMAP LOGIN and POP3 USER then require TLS first (AUTH not advertised pre-TLS; IMAP advertises LOGINDISABLED). Without the files, listeners are plain text and the status API says so |
 | `NOVAMAIL_SMTPS_PORT` | Submission over implicit TLS (e.g. 465, or 4465 unprivileged) | TLS from the first byte; requires the PEM pair below — without it the listener stays off and status says why. AUTH + sender ownership as on 587 |
 | `NOVAMAIL_IMAPS_PORT` | IMAP over implicit TLS (e.g. 993, or 4993) | Same PEM requirement; LOGIN available immediately (no LOGINDISABLED) |
 | `NOVAMAIL_INBOUND_AUTH=1` | Inbound SPF/DKIM/DMARC evaluation | Receive mail is checked against the sender's published SPF record, DKIM selector TXT and DMARC policy; a real `Authentication-Results` header is stamped. DNS failures report `temperror`, never a fake pass |
@@ -46,6 +48,14 @@ queued counts. Admin: `GET /api/novamail/queue`,
   Sent, Drafts, Trash, Junk are created per mailbox; UIDs are monotonic
   per folder and UIDVALIDITY is stable. BODY[] marks \Seen, BODY.PEEK[]
   does not.
+- **POP3**: CAPA (TOP/UIDL/USER/STLS/EXPIRE NEVER), USER/PASS (5 failed
+  attempts close the connection; APOP not offered — passwords are hashed),
+  STAT, LIST, RETR (dot-stuffed, marks \\Seen), TOP, DELE/RSET, UIDL
+  (`<uidValidity>-<uid>`, stable across sessions), NOOP, QUIT. Message
+  numbers snapshot INBOX at PASS; DELE marks delete only in the UPDATE
+  state on QUIT — a dropped connection deletes nothing, and only the
+  marked UIDs go (IMAP \\Deleted flags on other messages are untouched).
+  One POP3 session per mailbox per process (maildrop lock).
 - **Relay**: real SMTP client to MX hosts; a message is marked `sent` only
   after the receiving MX accepts DATA. Failures stay queued with the error
   recorded — external mail is never reported sent early. When the MX
@@ -65,7 +75,7 @@ queued counts. Admin: `GET /api/novamail/queue`,
   enforcement. Organizational domain is approximated without the full
   public suffix list (last two labels, three for common two-label
   suffixes) — that can only make alignment stricter, never a false pass.
-- **Implicit TLS**: SMTPS (465) and IMAPS (993) listeners alongside
+- **Implicit TLS**: SMTPS (465), IMAPS (993) and POP3S (995) listeners alongside
   STARTTLS, using the same operator PEM pair.
 
 ## Honest limits
@@ -74,7 +84,9 @@ queued counts. Admin: `GET /api/novamail/queue`,
   need the operator's PEM cert/key files; DKIM needs the operator's
   private key file plus publishing the selector TXT record in DNS. The
   status API reports configured / not-configured honestly for all of it.
-- No POP3, CalDAV, CardDAV, ActiveSync, MAPI or EWS (status API says so).
+- No CalDAV, CardDAV, ActiveSync, MAPI or EWS (status API says so).
+  POP3 is INBOX-only (no folder access, as POP3 defines) and its
+  maildrop lock is per-process, not across controller replicas.
 - Inbound SPF/DKIM/DMARC evaluation is opt-in (`NOVAMAIL_INBOUND_AUTH=1`)
   and enforcement is a separate opt-in (`NOVAMAIL_DMARC_ENFORCE=1`);
   neither is on until the operator turns it on. No ARC, no DMARC

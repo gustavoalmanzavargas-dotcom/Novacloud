@@ -70,11 +70,12 @@ Terms and About. *Endless solutions. Endless support.* See
 ## NovaMail
 
 Real SMTP receive, authenticated submission (sender ownership enforced),
-IMAP4rev1 mailbox access and an outbound MX relay queue over the same
+IMAP4rev1 and POP3 mailbox access and an outbound MX relay queue over the same
 PostgreSQL mailboxes the admin plane manages — opt-in by
 `NOVAMAIL_SMTP_PORT` / `NOVAMAIL_SUBMISSION_PORT` / `NOVAMAIL_IMAP_PORT` /
-`NOVAMAIL_RELAY=1`, with STARTTLS and DKIM signing when the operator
-configures cert/key files, POP3/CalDAV/CardDAV not built. See [docs/NOVAMAIL.md](docs/NOVAMAIL.md).
+`NOVAMAIL_POP3_PORT` / `NOVAMAIL_POP3S_PORT`, `NOVAMAIL_RELAY=1`, with
+STARTTLS/STLS and DKIM signing when the operator configures cert/key
+files; CalDAV/CardDAV not built. See [docs/NOVAMAIL.md](docs/NOVAMAIL.md).
 
 ## Infrastructure depth (VM / container / network)
 
