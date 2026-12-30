@@ -66,6 +66,19 @@ registered OIDC client (SSO), or an honest 409 "not configured". Register
 HorusSupport/Nexus CRM/etc. as stack services (kinds `horussupport`,
 `nexuscrm` now accepted) with base URLs to light their tiles up.
 
+## Own instance + transitional shim
+
+Nova Horizon now lives in its own repository/instance
+(`Ceyeberkepp/novahorizon`, own login/domain, running on NovaCloud
+infrastructure). Set `NOVAHORIZON_URL` on NovaCloud to that instance and
+`GET /horizon` here 302-redirects to it (subpath + query preserved,
+traversal rejected, credentials in the URL rejected). Unset or invalid,
+requests fall through to the embedded surface below — so the console
+keeps working until the own instance is deployed and verified in the
+operator's container, after which the embedded code can be removed.
+The token-authenticated `GET /api/horizon/infra-summary` stays: it is
+how the Horizon instance reads real infrastructure counts.
+
 ## Configuration
 
 - `NOVAGATE_LDAP_PORT` — enable the LDAP server (unset/0 = off).
@@ -78,6 +91,8 @@ HorusSupport/Nexus CRM/etc. as stack services (kinds `horussupport`,
   (default `novacloud-local`); peers must use distinct ids, and a peer's
   registered name on this side should match its instance id so its own
   changes are not echoed back.
+- `NOVAHORIZON_URL` — deployed Nova Horizon instance URL; enables the
+  `/horizon` redirect shim (unset = embedded surface).
 - `NOVA_PUBLIC_URL` — public issuer/base URL for SAML/OIDC (existing).
 
 Keys, hosting, DNS/TLS and real-device/SP interop proof remain operator-side.
