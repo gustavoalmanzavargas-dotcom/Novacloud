@@ -59,8 +59,10 @@ assertion signing, LDAP directory server (opt-in), Kerberos KDC
 krb5/Windows client interop still to prove on a deployed instance),
 RSAT-style journaled operations with
 both-ways replication between instances, and the managed graph database
-service that provisions Horus's graph instance. **Nova Horizon** (`/horizon`)
-is the separate suite entrance running on NovaCloud — one login, app tiles
+service that provisions Horus's graph instance. **Nova Horizon** (own repo/instance, `Ceyeberkepp/novahorizon`)
+is the separate suite entrance running on NovaCloud; set `NOVAHORIZON_URL`
+to that instance and this console's `/horizon` redirects to it (unset:
+the embedded surface still serves, nothing breaks pre-deploy) — one login, app tiles
 with real status, Needs attention / Suite health panels, Settings with
 Terms and About. *Endless solutions. Endless support.* See
 [docs/NOVAGATE-HORIZON.md](docs/NOVAGATE-HORIZON.md).

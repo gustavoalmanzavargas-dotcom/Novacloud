@@ -17,6 +17,7 @@ import { novaAgentConfigured, novaAgentRequest, novaAgentUpload } from './server
 import { registerHybridRoutes } from './server/hybridRoutes';
 import { registerNovaGateRoutes } from './server/novagateRoutes';
 import { registerNovaMailRoutes } from './server/novamail';
+import { horizonRedirectTarget } from './server/horizonShim';
 import {
   RESET_TOKEN_TTL_MINUTES, VERIFY_TOKEN_TTL_HOURS, authMailState, authTokenHash,
   decryptTotpSecret, encryptTotpSecret, externalOidcConfig, newAuthToken,
@@ -351,6 +352,17 @@ app.use(session({
   },
 }));
 app.use(writeRateLimit);
+
+// Transitional /horizon shim: Horizon is its own instance. Only when the
+// operator sets NOVAHORIZON_URL does this console redirect /horizon to
+// that instance; unset/invalid falls through to the embedded surface.
+app.get(['/horizon', '/horizon/*'], (req, res, next) => {
+  const q = req.originalUrl.includes('?') ? req.originalUrl.slice(req.originalUrl.indexOf('?')) : '';
+  const target = horizonRedirectTarget(process.env.NOVAHORIZON_URL, req.path, q);
+  if (!target) return next();
+  res.setHeader('Cache-Control', 'no-store');
+  return res.redirect(302, target);
+});
 
 // Nova Horizon (own instance, separate suite entrance) reads real
 // infrastructure counts from here with a shared bearer token the
