@@ -101,3 +101,57 @@ test('load balancer: bind failure rejects instead of faking success', async () =
   // 192.0.2.1 (TEST-NET) is not an address on this host.
   await assert.rejects(startLoadBalancer(config, '192.0.2.1'));
 });
+
+test('load balancer: least-connections avoids the busy target, active counts live', async () => {
+  // Backend a holds its first data connection open; b answers at once.
+  let releaseA;
+  const held = new Promise((resolve) => { releaseA = resolve; });
+  let aHeld = false;
+  const aServer = net.createServer((socket) => {
+    socket.on('data', async () => {
+      if (!aHeld) { aHeld = true; await held; }
+      socket.end('a');
+    });
+  });
+  await new Promise((resolve) => aServer.listen(0, '127.0.0.1', resolve));
+  const b = await backend('b');
+  const probe = await backend('probe');
+  const listenerPort = probe.port;
+  await new Promise((resolve) => probe.server.close(resolve));
+
+  const config = validateLoadBalancer({
+    name: 'web', listenerPort, algorithm: 'least_connections',
+    targets: [
+      { ip: '127.0.0.1', port: aServer.address().port },
+      { ip: '127.0.0.1', port: b.port },
+    ],
+    healthCheck: { intervalSeconds: 60, timeoutSeconds: 2, unhealthyThreshold: 1, healthyThreshold: 1 },
+  });
+  const lb = await startLoadBalancer(config, '127.0.0.1');
+  try {
+    assert.equal(lb.algorithm, 'least_connections');
+    await lb.checkHealthNow();
+    const first = request(listenerPort); // lands on a and is held
+    for (let i = 0; i < 100 && lb.targets[0].activeConnections !== 1; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(lb.targets[0].activeConnections, 1);
+    // a is busy (1 active), b idle: both next requests go to b, where
+    // round-robin would have sent the third back to a.
+    assert.equal(await request(listenerPort), 'b');
+    assert.equal(await request(listenerPort), 'b');
+    releaseA();
+    assert.equal(await first, 'a');
+    for (let i = 0; i < 100
+      && lb.targets.some((t) => t.activeConnections !== 0); i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.deepEqual(lb.targets.map((t) => t.activeConnections), [0, 0]);
+    assert.deepEqual(lb.targets.map((t) => t.connections), [1, 2]);
+  } finally {
+    releaseA();
+    await lb.close();
+    aServer.close();
+    b.server.close();
+  }
+});

@@ -100,7 +100,8 @@ resize CPU/memory (live via systemd when running). DHCP serves the IPAM
 reservations via dnsmasq (static-only, stable container MACs), floating
 IPs DNAT/SNAT via nftables from an operator-declared pool, and internal
 TCP load balancers listen on the tenant gateway and proxy round-robin
-to allocated targets with real TCP health checks — each stored with an
+(or least-connections, when configured) to allocated targets with real
+TCP health checks and live active-connection counts — each stored with an
 honest `applied: false` reason when the host primitive is unavailable.
 Nova Horizon reads real infrastructure counts from the
 token-authenticated `GET /api/horizon/infra-summary`. No hot-plug, live

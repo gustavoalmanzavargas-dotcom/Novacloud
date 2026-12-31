@@ -6,7 +6,8 @@ import {
   parseFloatingPool, parseQmpReply, qmpCommandLine,
   renderContainerNetworkUnit, renderDnsmasqConfig, renderFloatingNft,
   renderNftables,
-  pickLoadBalancerTarget, validateContainerResize, validateDhcpConfig,
+  pickLeastConnectionsTarget, pickLoadBalancerTarget,
+  validateContainerResize, validateDhcpConfig,
   validateFirewallRule, validateLoadBalancer,
   validateVmResize,
 } from '../server/infraCore.ts';
@@ -198,6 +199,7 @@ test('load balancer: validation defaults and refusals', () => {
   });
   assert.equal(config.targets[0].port, 8080); // defaults to listener port
   assert.equal(config.enabled, true);
+  assert.equal(config.algorithm, 'round_robin'); // default, incl. old records
   assert.deepEqual(config.healthCheck, {
     intervalSeconds: 10, timeoutSeconds: 3, unhealthyThreshold: 2, healthyThreshold: 1,
   });
@@ -224,4 +226,36 @@ test('load balancer: round-robin pick skips unhealthy, null when all down', () =
   assert.deepEqual(pickLoadBalancerTarget(['unknown', 'unhealthy'], 0), { index: 0, nextCursor: 1 });
   assert.equal(pickLoadBalancerTarget(['unhealthy', 'unhealthy'], 0), null);
   assert.equal(pickLoadBalancerTarget([], 0), null);
+});
+
+test('load balancer: least-connections pick, validation, unhealthy skipped', () => {
+  const config = validateLoadBalancer({
+    name: 'web', listenerPort: 80, algorithm: 'least_connections',
+    targets: [{ ip: '10.0.0.2' }, { ip: '10.0.0.3' }],
+  });
+  assert.equal(config.algorithm, 'least_connections');
+  assert.throws(() => validateLoadBalancer({
+    name: 'web', listenerPort: 80, algorithm: 'sticky',
+    targets: [{ ip: '10.0.0.2' }],
+  }), /algorithm must be round_robin or least_connections/);
+  // Fewest active wins regardless of cursor.
+  assert.deepEqual(
+    pickLeastConnectionsTarget(['healthy', 'healthy'], [3, 1], 0),
+    { index: 1, nextCursor: 0 });
+  assert.deepEqual(
+    pickLeastConnectionsTarget(['healthy', 'healthy'], [0, 2], 1),
+    { index: 0, nextCursor: 1 });
+  // Ties scan from the cursor, so equal targets spread.
+  assert.deepEqual(
+    pickLeastConnectionsTarget(['healthy', 'healthy'], [1, 1], 0),
+    { index: 0, nextCursor: 1 });
+  assert.deepEqual(
+    pickLeastConnectionsTarget(['healthy', 'healthy'], [1, 1], 1),
+    { index: 1, nextCursor: 0 });
+  // Unhealthy never wins, even idle; unknown is tried.
+  assert.deepEqual(
+    pickLeastConnectionsTarget(['unhealthy', 'unknown'], [0, 9], 0),
+    { index: 1, nextCursor: 0 });
+  assert.equal(pickLeastConnectionsTarget(['unhealthy'], [0], 0), null);
+  assert.equal(pickLeastConnectionsTarget([], [], 0), null);
 });

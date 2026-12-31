@@ -864,6 +864,7 @@ function loadBalancerView(item: NovaLoadBalancer) {
       return state ? { ...state } : {
         ip: target.ip, port: target.port, health: 'unknown' as const,
         consecutiveSuccesses: 0, consecutiveFailures: 0, connections: 0,
+        activeConnections: 0,
         connectFailures: 0, lastCheckedAt: null, lastError: null,
       };
     }),
@@ -910,7 +911,8 @@ async function applyLoadBalancer(item: NovaLoadBalancer) {
     runningLoadBalancers.set(item.id, running);
     return done(true,
       `Listening on ${network.gateway}:${item.listenerPort} (internal), `
-      + `round-robin to ${item.targets.length} target(s) with TCP health checks.`);
+      + `${item.algorithm === 'least_connections' ? 'least-connections' : 'round-robin'} `
+      + `to ${item.targets.length} target(s) with TCP health checks.`);
   } catch (error) {
     return done(false,
       `Load balancer stored but not listening: cannot bind ${network.gateway}:${item.listenerPort} `
@@ -1721,6 +1723,7 @@ app.put('/v1/load-balancers/:id', async (req, res) => {
       targets: req.body?.targets ?? current.targets,
       healthCheck: req.body?.healthCheck ?? current.healthCheck,
       enabled: req.body?.enabled ?? current.enabled,
+      algorithm: req.body?.algorithm ?? current.algorithm,
     });
     const network = readNetwork(current.networkId);
     for (const target of config.targets) {
