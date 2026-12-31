@@ -2259,6 +2259,7 @@ app.post('/api/networking/load-balancers', requireAuth, async (req, res) => {
       networkId: req.body?.networkId, name: req.body?.name,
       listenerPort: req.body?.listenerPort, targets: req.body?.targets,
       healthCheck: req.body?.healthCheck, enabled: req.body?.enabled,
+      algorithm: req.body?.algorithm,
     }, 60000);
     await syncNovaAgentInventory();
     res.status(201).json(item);
@@ -2273,7 +2274,7 @@ app.put('/api/networking/load-balancers/:id', requireAuth, async (req, res) => {
       `/v1/load-balancers/${encodeURIComponent(req.params.id)}`, 'PUT', {
         name: req.body?.name, listenerPort: req.body?.listenerPort,
         targets: req.body?.targets, healthCheck: req.body?.healthCheck,
-        enabled: req.body?.enabled,
+        enabled: req.body?.enabled, algorithm: req.body?.algorithm,
       }, 60000);
     await syncNovaAgentInventory();
     res.json(item);

@@ -508,10 +508,11 @@ export function renderFloatingNft(mappings: FloatingMapping[]): string {
   return lines.join('\n');
 }
 
-// --- Load balancers (internal TCP, round-robin + health checks) ------------
+// --- Load balancers (internal TCP + health checks) ------------------------
 // An internal load balancer listens on the tenant network's gateway
 // address (the bridge address guests already route to) and proxies TCP
-// round-robin to IPAM-allocated targets on that network. The agent owns
+// to IPAM-allocated targets on that network, round-robin by default or
+// least-connections when configured. The agent owns
 // the real proxy + TCP health checks (server/loadBalancer.ts); this core
 // only validates the shape and picks targets. No public VIP is claimed:
 // a floating IP cannot point at the gateway (it is not an allocation),
@@ -524,12 +525,15 @@ export interface LoadBalancerHealthCheck {
   unhealthyThreshold: number;
   healthyThreshold: number;
 }
+export type LoadBalancerAlgorithm = 'round_robin' | 'least_connections';
+
 export interface LoadBalancerConfig {
   name: string;
   listenerPort: number;
   targets: LoadBalancerTarget[];
   healthCheck: LoadBalancerHealthCheck;
   enabled: boolean;
+  algorithm: LoadBalancerAlgorithm;
 }
 
 export function validateLoadBalancer(input: any): LoadBalancerConfig {
@@ -581,12 +585,19 @@ export function validateLoadBalancer(input: any): LoadBalancerConfig {
     || healthCheck.healthyThreshold < 1 || healthCheck.healthyThreshold > 10) {
     throw new Error('Health check thresholds must be between 1 and 10');
   }
+  const rawAlgorithm = input?.algorithm;
+  if (rawAlgorithm !== undefined && rawAlgorithm !== null && rawAlgorithm !== ''
+    && rawAlgorithm !== 'round_robin' && rawAlgorithm !== 'least_connections') {
+    throw new Error('Load balancer algorithm must be round_robin or least_connections');
+  }
   return {
     name,
     listenerPort,
     targets,
     healthCheck,
     enabled: input?.enabled === undefined ? true : Boolean(input.enabled),
+    algorithm: rawAlgorithm === 'least_connections'
+      ? 'least_connections' : 'round_robin',
   };
 }
 
@@ -612,4 +623,38 @@ export function pickLoadBalancerTarget(
     }
   }
   return null;
+}
+
+/**
+ * Least-connections pick: among targets that are not known-unhealthy,
+ * return the one with the fewest ACTIVE connections right now (real
+ * runtime count from the proxy, never a stored guess). Ties break by
+ * scanning from cursor, so equal targets still spread round-robin
+ * instead of pinning the first target. A missing/invalid active count
+ * counts as 0 only for that entry's comparison -- callers pass the
+ * proxy's live array, one entry per target. Null when every target is
+ * unhealthy or there are no targets.
+ */
+export function pickLeastConnectionsTarget(
+  health: LoadBalancerTargetHealth[],
+  activeConnections: number[],
+  cursor: number,
+): { index: number; nextCursor: number } | null {
+  if (!health.length) return null;
+  const start = ((Math.floor(cursor) % health.length) + health.length) % health.length;
+  let best: number | null = null;
+  let bestActive = Number.POSITIVE_INFINITY;
+  for (let offset = 0; offset < health.length; offset += 1) {
+    const index = (start + offset) % health.length;
+    if (health[index] === 'unhealthy') continue;
+    const raw = activeConnections[index];
+    const active = Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
+    if (active < bestActive) {
+      best = index;
+      bestActive = active;
+      if (active === 0 && offset === 0) break;
+    }
+  }
+  if (best === null) return null;
+  return { index: best, nextCursor: (best + 1) % health.length };
 }

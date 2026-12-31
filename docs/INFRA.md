@@ -67,11 +67,16 @@ this console.
 ## Load balancers (internal TCP)
 
 - `POST /api/networking/load-balancers` with `{networkId, name,
-  listenerPort, targets: [{ip, port?}], healthCheck?, enabled?}`
-  creates an internal TCP load balancer: the Nova Agent listens on the
-  tenant network's gateway address (the bridge address guests already
-  route to) and proxies each connection round-robin to a target that
-  is not known-unhealthy. Targets must be IPAM allocations on that
+  listenerPort, targets: [{ip, port?}], healthCheck?, enabled?,
+  algorithm?}` creates an internal TCP load balancer: the Nova Agent
+  listens on the tenant network's gateway address (the bridge address
+  guests already route to) and proxies each connection to a target
+  that is not known-unhealthy — round-robin by default, or
+  `algorithm: "least_connections"` for the target with the fewest
+  live proxied connections (ties spread from the round-robin cursor;
+  per-target `activeConnections` is reported live, runtime only).
+  Records stored before algorithms existed stay round-robin; any
+  other algorithm value is refused. Targets must be IPAM allocations on that
   network (allocate first, same rule as floating-IP fixed addresses);
   target port defaults to the listener port. One enabled listener per
   network+port.
@@ -84,7 +89,8 @@ this console.
   reports live `running`, per-target health/connections/last error,
   and totals — runtime state only, never persisted as fact.
 - `PUT /api/networking/load-balancers/:id` updates name/port/targets/
-  health check/enabled and restarts the proxy; `DELETE …/:id` stops
+  health check/enabled/algorithm (omitted fields keep their current
+  values) and restarts the proxy; `DELETE …/:id` stops
   and removes it. Releasing a target allocation removes that target
   from every load balancer using it (zero targets left ⇒ not
   listening, said plainly). Enabled load balancers restore on agent
@@ -95,7 +101,8 @@ this console.
   (QEMU user NAT), a disabled record, or a gateway address the agent
   cannot bind ⇒ stored with `applied: false` and the reason, never a
   silent success. TCP only; no TLS termination, no L7 routing, no
-  sticky sessions. Real-guest proof still needs Gustavo's host test.
+  sticky sessions, no weighted targets. Real-guest proof still needs
+  Gustavo's host test.
 
 ## VMs: resize, volumes, graceful power
 

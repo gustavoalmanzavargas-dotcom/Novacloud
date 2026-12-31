@@ -1,7 +1,8 @@
 // NovaCloud internal TCP load balancer runtime — the real proxy behind
 // the load-balancer records the Nova Agent stores. Listens on one
 // address (the tenant bridge gateway), proxies each TCP connection
-// round-robin to a target that is not known-unhealthy, retries the
+// round-robin (default) or least-connections to a target that is not
+// known-unhealthy, retries the
 // next target when a connect fails before any client bytes move, and
 // runs TCP health checks on the configured interval/thresholds.
 // Pure Node net; no fake success — start() rejects when the listen
@@ -10,7 +11,9 @@
 
 import net from 'net';
 import {
+  pickLeastConnectionsTarget,
   pickLoadBalancerTarget,
+  type LoadBalancerAlgorithm,
   type LoadBalancerConfig,
   type LoadBalancerTargetHealth,
 } from './infraCore.ts';
@@ -22,6 +25,8 @@ export interface LoadBalancerTargetState {
   consecutiveSuccesses: number;
   consecutiveFailures: number;
   connections: number;
+  /** Live proxied connections right now (runtime only). */
+  activeConnections: number;
   connectFailures: number;
   lastCheckedAt: string | null;
   lastError: string | null;
@@ -30,6 +35,7 @@ export interface LoadBalancerTargetState {
 export interface RunningLoadBalancer {
   listenAddress: string;
   listenerPort: number;
+  algorithm: LoadBalancerAlgorithm;
   targets: LoadBalancerTargetState[];
   totalConnections: number;
   refusedNoHealthyTarget: number;
@@ -73,6 +79,7 @@ export function startLoadBalancer(
     consecutiveSuccesses: 0,
     consecutiveFailures: 0,
     connections: 0,
+    activeConnections: 0,
     connectFailures: 0,
     lastCheckedAt: null,
     lastError: null,
@@ -112,7 +119,12 @@ export function startLoadBalancer(
     const attempt = (): void => {
       const health = targets.map((target, index) => (
         tried.has(index) ? 'unhealthy' as const : target.health));
-      const pick = pickLoadBalancerTarget(health, cursor);
+      // Records stored before algorithms existed have no field:
+      // they were round-robin, and stay round-robin.
+      const pick = config.algorithm === 'least_connections'
+        ? pickLeastConnectionsTarget(
+          health, targets.map((target) => target.activeConnections), cursor)
+        : pickLoadBalancerTarget(health, cursor);
       if (!pick) {
         refusedNoHealthyTarget += 1;
         client.destroy();
@@ -123,14 +135,23 @@ export function startLoadBalancer(
       const target = targets[pick.index];
       const upstream = net.connect({ host: target.ip, port: target.port });
       let connected = false;
+      let countedActive = false;
+      const releaseActive = () => {
+        if (!countedActive) return;
+        countedActive = false;
+        target.activeConnections = Math.max(0, target.activeConnections - 1);
+      };
       upstream.once('connect', () => {
         connected = true;
+        countedActive = true;
         target.connections += 1;
+        target.activeConnections += 1;
         totalConnections += 1;
         client.pipe(upstream);
         upstream.pipe(client);
         client.resume();
       });
+      upstream.once('close', releaseActive);
       upstream.once('error', () => {
         if (connected) {
           client.destroy();
@@ -146,8 +167,8 @@ export function startLoadBalancer(
         }
         attempt();
       });
-      client.once('error', () => upstream.destroy());
-      client.once('close', () => upstream.destroy());
+      client.once('error', () => { releaseActive(); upstream.destroy(); });
+      client.once('close', () => { releaseActive(); upstream.destroy(); });
     };
     attempt();
   });
@@ -164,6 +185,8 @@ export function startLoadBalancer(
       resolve({
         listenAddress,
         listenerPort: config.listenerPort,
+        algorithm: config.algorithm === 'least_connections'
+          ? 'least_connections' : 'round_robin',
         targets,
         get totalConnections() { return totalConnections; },
         get refusedNoHealthyTarget() { return refusedNoHealthyTarget; },
