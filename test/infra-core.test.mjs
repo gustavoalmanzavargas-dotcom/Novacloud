@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  allocateFloatingIp, allocateIp, cidrsOverlap, evaluateVolumeAttach,
-  ipInCidr, normalizeMac, parseCidr, parseFloatingPool, parseQmpReply,
-  qmpCommandLine, renderDnsmasqConfig, renderFloatingNft, renderNftables,
+  allocateFloatingIp, allocateIp, cidrsOverlap, deriveMac,
+  evaluateVolumeAttach, ipInCidr, normalizeMac, parseCidr,
+  parseFloatingPool, parseQmpReply, qmpCommandLine,
+  renderContainerNetworkUnit, renderDnsmasqConfig, renderFloatingNft,
+  renderNftables,
   validateContainerResize, validateDhcpConfig, validateFirewallRule,
   validateVmResize,
 } from '../server/infraCore.ts';
@@ -162,4 +164,28 @@ test('floating: nft DNAT/SNAT rendering', () => {
   assert.throws(() => renderFloatingNft([
     { floatingIp: 'bad', fixedIp: '10.0.0.2', bridge: 'nvb0' },
   ]), /Invalid IPv4/);
+});
+
+test('container mac: deterministic derivation + networkd unit', () => {
+  const a = deriveMac('3f8a1c2e-1111-4000-8000-000000000001');
+  assert.match(a, /^52:54:00:[0-9a-f]{2}:[0-9a-f]{2}:[0-9a-f]{2}$/);
+  assert.equal(deriveMac('3f8a1c2e-1111-4000-8000-000000000001'), a); // stable across restarts
+  assert.notEqual(deriveMac('3f8a1c2e-1111-4000-8000-000000000002'), a);
+  assert.equal(normalizeMac(a), a); // unicast, locally administered
+  assert.throws(() => deriveMac(''), /seed/);
+  assert.throws(() => normalizeMac('01:00:5e:00:00:01'), /multicast/);
+  const unit = renderContainerNetworkUnit({ mac: a });
+  assert.match(unit, /\[Match\]\nName=host0/);
+  assert.match(unit, new RegExp(`MACAddress=${a}`));
+  assert.match(unit, /DHCP=ipv4/);
+  assert.throws(() => renderContainerNetworkUnit({ mac: 'nope' }), /Invalid MAC/);
+  assert.throws(() => renderContainerNetworkUnit({ mac: a, interfaceName: 'a b' }), /interface/);
+  // The derived MAC flows into a real dnsmasq reservation line.
+  const conf = renderDnsmasqConfig({
+    bridge: 'nvb0123456789', cidr: '10.200.20.0/24', gateway: '10.200.20.1',
+    config: { enabled: true, leaseSeconds: 3600, dnsServers: [] },
+    reservations: [{ mac: a, ip: '10.200.20.5', label: 'ct-web' }],
+    leaseFile: '/tmp/x.leases',
+  });
+  assert.match(conf, new RegExp(`dhcp-host=${a},10\\.200\\.20\\.5,ct-web,3600s`));
 });

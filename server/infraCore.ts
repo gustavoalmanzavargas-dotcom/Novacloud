@@ -302,7 +302,65 @@ export function normalizeMac(input: string): string {
   if (text === '00:00:00:00:00:00' || text === 'ff:ff:ff:ff:ff:ff') {
     throw new Error(`Invalid MAC address: ${input}`);
   }
+  // Multicast bit (LSB of first octet): a station MAC is unicast. A
+  // multicast "MAC" in a DHCP reservation would never match a real NIC.
+  if (parseInt(text.slice(0, 2), 16) & 1) {
+    throw new Error(`Invalid MAC address (multicast): ${input}`);
+  }
   return text;
+}
+
+/** Deterministic locally-administered MAC for a Nova workload, derived
+ *  from its stable id (FNV-1a over the seed, QEMU 52:54:00 prefix — the
+ *  same prefix VM creation uses). Containers get the same MAC on every
+ *  restart and across agent restarts, so their IPAM allocation can carry
+ *  a real DHCP reservation instead of being counted withoutMac forever.
+ *  Derivation is not uniqueness proof: allocateForOwner refuses a MAC
+ *  already held by another owner on the same network. */
+export function deriveMac(seed: string): string {
+  const text = String(seed || '').trim();
+  if (!text) throw new Error('A seed is required to derive a MAC address');
+  let hash = 0x811c9dc5;
+  const bytes: number[] = [];
+  for (let round = 0; bytes.length < 3; round += 1) {
+    for (let i = 0; i < text.length; i += 1) {
+      hash ^= text.charCodeAt(i) + round;
+      hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
+    bytes.push((hash >>> 16) & 0xff);
+  }
+  const hex = bytes.map((b) => b.toString(16).padStart(2, '0')).join(':');
+  return `52:54:00:${hex}`;
+}
+
+/** systemd-networkd unit written into a bridge container's rootfs: pins
+ *  the derived MAC on the nspawn veth (host0 inside the container) and
+ *  asks DHCPv4 for the reservation dnsmasq serves. Without this the
+ *  container would present nspawn's own MAC and never match its
+ *  dhcp-host line. Pure render; the agent writes the file and enables
+ *  systemd-networkd in the rootfs. Real lease still needs a real bridge
+ *  + dnsmasq + networkd on the host — reported, never assumed. */
+export function renderContainerNetworkUnit(input: { mac: string; interfaceName?: string }): string {
+  const mac = normalizeMac(input.mac);
+  const iface = String(input.interfaceName || 'host0').trim();
+  if (!/^[A-Za-z0-9_.:-]{1,32}$/.test(iface)) throw new Error('Invalid container interface name');
+  return [
+    '# NovaCloud container networking — generated, do not edit.',
+    '[Match]',
+    `Name=${iface}`,
+    '',
+    '[Link]',
+    `MACAddress=${mac}`,
+    '',
+    '[Network]',
+    'DHCP=ipv4',
+    'IPv6AcceptRA=no',
+    '',
+    '[DHCPv4]',
+    'UseDNS=yes',
+    'UseRoutes=yes',
+    '',
+  ].join('\n');
 }
 
 export function validateDhcpConfig(input: any, current?: DhcpConfig): DhcpConfig {

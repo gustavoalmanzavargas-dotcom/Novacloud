@@ -43,10 +43,13 @@ this console.
   reservations via dnsmasq on the tenant bridge: static-only
   (`dhcp-range=<network>,static,…`, no dynamic pool fighting IPAM),
   `dhcp-host` per allocation with a known MAC (VMs record their MAC at
-  creation; manual allocations may pass `mac`), router = gateway,
+  creation; bridge containers get a stable derived MAC — see below;
+  manual allocations may pass `mac`), router = gateway,
   optional DNS servers. Allocation changes re-render and restart
-  dnsmasq. Allocations without a MAC (containers today) are counted in
-  `dhcp.applied.withoutMac` and get no lease — never invented. No
+  dnsmasq. Allocations without a MAC (manual, no `mac` passed) are
+  counted in `dhcp.applied.withoutMac` and get no lease — never
+  invented. A MAC already held by another owner on the network is
+  refused at allocation time, and multicast MACs are rejected. No
   bridge (QEMU user NAT) or no dnsmasq on the host ⇒ stored with
   `applied: false` and the reason.
 - Floating IPs: `POST /api/networking/floating-ips`
@@ -84,8 +87,16 @@ this console.
 
 - Container creation accepts `networkId` to attach to a tenant bridge
   (`systemd-nspawn --network-bridge`) with an IPAM reservation, instead
-  of the default private namespace. As with VMs, the address is a
-  reservation until the container configures it (no DHCP server yet).
+  of the default private namespace. Bridge containers get a stable
+  derived MAC (`52:54:00:…`, deterministic from the container id, same
+  on every restart; returned as `mac`), the allocation carries it so
+  DHCP serves the reserved address, and the agent writes a
+  systemd-networkd unit into the rootfs
+  (`etc/systemd/network/10-nova-bridge.network`: pins that MAC on
+  `host0`, `DHCP=ipv4`) and enables systemd-networkd there. Containers
+  created before this are backfilled on their next start. A real lease
+  still needs a real bridge + dnsmasq + networkd on the host — unproven
+  until Gustavo's host test, like the rest of the host primitives.
 - `PATCH /api/containers/:id` updates CPU/memory limits; on a running
   container the new limits are applied live with
   `systemctl set-property --runtime` and the response reports
