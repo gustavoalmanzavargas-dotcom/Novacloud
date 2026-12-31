@@ -14,7 +14,9 @@ import {
   Download,
   Clock,
   Laptop,
+  Mail,
 } from 'lucide-react';
+import { MailSettingsPanel } from '../MailSettingsPanel';
 
 interface SettingsViewProps {
   themeMode?: 'dark' | 'light';
@@ -30,13 +32,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onTabChange,
 }) => {
   const isLight = themeMode === 'light';
-  const getInitialTab = (): 'appearance' | 'organization' | 'security' => {
+  const getInitialTab = (): 'appearance' | 'organization' | 'security' | 'mail' => {
+    if (activeSubTab === 'mail') return 'mail';
     if (activeSubTab === 'organization' || activeSubTab === 'general') return 'organization';
     if (activeSubTab === 'security' || activeSubTab === 'audit') return 'security';
     return 'appearance';
   };
 
-  const [activeTab, setActiveTab] = useState<'appearance' | 'organization' | 'security'>(getInitialTab());
+  const [activeTab, setActiveTab] = useState<'appearance' | 'organization' | 'security' | 'mail'>(getInitialTab());
   const [tenantName, setTenantName] = useState('Cyverax Core Systems');
   const [primaryRegion, setPrimaryRegion] = useState('us-atl-1 (Atlanta - East)');
   const [emailAlerts, setEmailAlerts] = useState(true);
@@ -48,7 +51,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   useEffect(() => {
     if (!activeSubTab) return;
-    if (activeSubTab === 'appearance') {
+    if (activeSubTab === 'mail') {
+      setActiveTab('mail');
+    } else if (activeSubTab === 'appearance') {
       setActiveTab('appearance');
     } else if (activeSubTab === 'organization' || activeSubTab === 'general') {
       setActiveTab('organization');
@@ -57,7 +62,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   }, [activeSubTab]);
 
-  const handleTabSwitch = (tab: 'appearance' | 'organization' | 'security') => {
+  const handleTabSwitch = (tab: 'appearance' | 'organization' | 'security' | 'mail') => {
     setActiveTab(tab);
     onTabChange?.(tab);
   };
@@ -172,6 +177,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         >
           <Shield className="w-3.5 h-3.5" />
           <span>Security & Timeouts</span>
+        </button>
+
+        <button
+          id="tab-set-mail"
+          type="button"
+          onClick={() => handleTabSwitch('mail')}
+          className={`flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-t-lg transition-all border-b-2 cursor-pointer whitespace-nowrap ${
+            activeTab === 'mail'
+              ? isLight
+                ? 'border-cyan-600 text-cyan-700 bg-cyan-50/50'
+                : 'border-cyan-400 text-cyan-300 bg-cyan-500/10'
+              : isLight
+              ? 'border-transparent text-slate-500 hover:text-slate-800'
+              : 'border-transparent text-slate-400 hover:text-slate-200'
+          }`}
+        >
+          <Mail className="w-3.5 h-3.5" />
+          <span>Mail</span>
         </button>
       </div>
 
@@ -495,6 +518,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         )}
       </form>
+      {activeTab === 'mail' && <MailSettingsPanel isLight={isLight} />}
     </div>
   );
 };

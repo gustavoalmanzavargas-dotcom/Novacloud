@@ -1033,3 +1033,12 @@ CREATE TABLE IF NOT EXISTS wopi_locks (
   expires_at TIMESTAMPTZ NOT NULL,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Settings > Mail (SMTP GUI slice): singleton outbound relay /
+-- smart-host settings + branded templates. Smart-host password is
+-- AES-GCM ciphertext inside the JSON, never plaintext, never returned.
+CREATE TABLE IF NOT EXISTS mail_settings (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  settings JSONB NOT NULL DEFAULT '{}'::jsonb,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

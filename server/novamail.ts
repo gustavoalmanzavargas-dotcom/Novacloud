@@ -46,6 +46,12 @@ import {
   parseSequenceSet, parseSmtpPath,
 } from './novamailCore.ts';
 import { evaluateInboundAuth, type MailAuthResolver } from './mailAuth.ts';
+import {
+  buildRawMail, discoverMailSettings, effectiveRelayEnabled, isEmailAddress,
+  loadMailSettings, publicMailSettings, renderMailTemplate, saveMailSettings,
+  smartHostPassword, validateMailSettings, type MailSecurity, type MailSettings,
+  type MailTemplateId,
+} from './mailSettings.ts';
 
 export interface MailIdentity {
   mailboxId: string;
@@ -1839,6 +1845,18 @@ export interface RelayDeps {
   tlsCa?: string | Buffer;
   /** Sign queued mail from the DKIM domain at relay time if unsigned. */
   dkim?: MailDkimOptions | null;
+  /** Smart-host relay (Settings > Mail): deliver through the operator's
+   *  SMTP provider instead of recipient MX hosts. Credentials are only
+   *  ever sent over TLS (starttls required / implicit ssl). */
+  smarthost?: SmartHostOptions | null;
+}
+
+export interface SmartHostOptions {
+  host: string;
+  port: number;
+  security: MailSecurity;
+  username?: string;
+  password?: string;
 }
 
 function smtpClientExchange(socket: net.Socket, timeoutMs: number): {
@@ -1980,6 +1998,78 @@ export async function deliverViaMx(item: QueuedMail, deps: RelayDeps = {}): Prom
   throw lastError;
 }
 
+/** Deliver one queued message through the configured smart host.
+ *  security=starttls fails closed when the host does not advertise
+ *  STARTTLS (credentials and mail never downgrade to plaintext);
+ *  security=ssl is implicit TLS from the first byte; security=none
+ *  is plaintext and validation refuses credentials with it. */
+export async function deliverViaSmartHost(
+  item: QueuedMail, smarthost: SmartHostOptions, deps: RelayDeps = {},
+): Promise<void> {
+  const timeoutMs = deps.timeoutMs || 30_000;
+  const socket: net.Socket = smarthost.security === 'ssl' && !deps.connect
+    ? tls.connect({ host: smarthost.host, port: smarthost.port,
+        servername: smarthost.host, rejectUnauthorized: deps.tlsRejectUnauthorized !== false,
+        ca: deps.tlsCa }) as unknown as net.Socket
+    : deps.connect
+      ? deps.connect(smarthost.host, smarthost.port)
+      : net.connect(smarthost.port, smarthost.host);
+  try {
+    socket.setTimeout(timeoutMs, () => socket.destroy(new Error('SMTP smart-host timeout')));
+    const client = smtpClientExchange(socket, timeoutMs);
+    const greeting = await client.readReply();
+    if (greeting.code !== 220) throw new Error(`smart-host greeting ${greeting.code} ${greeting.text}`);
+    let reply = await client.command(`EHLO ${HOSTNAME()}`);
+    if (reply.code >= 400) reply = await client.command(`HELO ${HOSTNAME()}`);
+    if (reply.code >= 400) throw new Error(`EHLO rejected ${reply.code} ${reply.text}`);
+    if (smarthost.security === 'starttls') {
+      if (!/\bSTARTTLS\b/i.test(reply.text)) {
+        throw new Error('smart host does not advertise STARTTLS; refusing plaintext delivery');
+      }
+      reply = await client.command('STARTTLS');
+      if (reply.code !== 220) throw new Error(`STARTTLS rejected ${reply.code} ${reply.text}`);
+      await client.upgradeToTls(smarthost.host, deps);
+      reply = await client.command(`EHLO ${HOSTNAME()}`);
+      if (reply.code >= 400) throw new Error(`EHLO after STARTTLS rejected ${reply.code} ${reply.text}`);
+    }
+    if (smarthost.username) {
+      if (smarthost.security === 'none') {
+        throw new Error('refusing to send smart-host credentials over a plaintext connection');
+      }
+      const plain = Buffer.from(
+        `\0${smarthost.username}\0${smarthost.password || ''}`, 'utf8').toString('base64');
+      reply = await client.command(`AUTH PLAIN ${plain}`);
+      if (reply.code >= 400) {
+        // Fall back to AUTH LOGIN for providers without PLAIN.
+        reply = await client.command('AUTH LOGIN');
+        if (reply.code === 334) {
+          reply = await client.command(Buffer.from(smarthost.username, 'utf8').toString('base64'));
+        }
+        if (reply.code === 334) {
+          reply = await client.command(Buffer.from(smarthost.password || '', 'utf8').toString('base64'));
+        }
+      }
+      if (reply.code >= 400) throw new Error(`smart-host AUTH rejected ${reply.code} ${reply.text}`);
+    }
+    reply = await client.command(`MAIL FROM:<${item.envelopeFrom}>`);
+    if (reply.code >= 400) throw new Error(`MAIL FROM rejected ${reply.code} ${reply.text}`);
+    reply = await client.command(`RCPT TO:<${item.recipient}>`);
+    if (reply.code >= 400) throw new Error(`RCPT TO rejected ${reply.code} ${reply.text}`);
+    reply = await client.command('DATA');
+    if (reply.code !== 354) throw new Error(`DATA rejected ${reply.code} ${reply.text}`);
+    const raw = maybeDkimSign(item.raw, item.envelopeFrom, deps.dkim);
+    client.write(dotStuff(raw));
+    client.write('.\r\n');
+    reply = await client.readReply();
+    if (reply.code >= 400) throw new Error(`message rejected ${reply.code} ${reply.text}`);
+    await client.command('QUIT').catch(() => undefined);
+    client.end();
+  } catch (error) {
+    socket.destroy();
+    throw error;
+  }
+}
+
 export async function runRelayOnce(store: MailStore, deps: RelayDeps = {}): Promise<{
   attempted: number; sent: number; failed: number; requeued: number;
 }> {
@@ -1990,7 +2080,8 @@ export async function runRelayOnce(store: MailStore, deps: RelayDeps = {}): Prom
   for (const item of due) {
     const attempts = item.attempts + 1;
     try {
-      await deliverViaMx(item, deps);
+      if (deps.smarthost) await deliverViaSmartHost(item, deps.smarthost, deps);
+      else await deliverViaMx(item, deps);
       await store.updateQueue(item.id, {
         status: 'sent', attempts, lastError: null, nextAttemptAt: new Date(),
       });
@@ -2077,14 +2168,33 @@ export function registerNovaMailRoutes(app: Express, deps: NovaMailDeps): {
     store, verifyPassword: deps.verifyPassword,
     port: tlsConfig.tls ? pop3sPort : 0, tls: tlsConfig.tls, implicitTls: true,
   });
+  // Relay worker: settings are re-read every pass so Settings > Mail
+  // (mode, smart host, relay on/off) applies without a restart. The
+  // NOVAMAIL_RELAY env remains the bootstrap default until an admin
+  // saves GUI settings. A pass with the relay off does nothing.
+  const relayDeps = async (): Promise<{ enabled: boolean; deps: RelayDeps; settings: MailSettings }> => {
+    const settings = await loadMailSettings(deps.pool, process.env);
+    const enabled = effectiveRelayEnabled(settings, process.env);
+    return {
+      enabled, settings,
+      deps: {
+        dkim: dkimConfig.dkim,
+        smarthost: settings.mode === 'smarthost' && settings.host ? {
+          host: settings.host, port: settings.port, security: settings.security,
+          username: settings.username || undefined,
+          password: smartHostPassword(settings, String(process.env.SESSION_SECRET || '')) || undefined,
+        } : null,
+      },
+    };
+  };
+  const relayTimer = setInterval(() => {
+    relayDeps().then(({ enabled, deps: rd }) => {
+      if (!enabled) return undefined;
+      return runRelayOnce(store, rd);
+    }).catch((error) => console.error('[novamail] relay pass failed:', error.message));
+  }, 60_000);
+  relayTimer.unref();
   const relayEnabled = process.env.NOVAMAIL_RELAY === '1';
-  if (relayEnabled) {
-    const timer = setInterval(() => {
-      runRelayOnce(store, { dkim: dkimConfig.dkim }).catch((error) =>
-        console.error('[novamail] relay pass failed:', error.message));
-    }, 60_000);
-    timer.unref();
-  }
 
   const wrap = (fn: (req: Request, res: Response) => Promise<unknown>): Handler =>
     (req, res) => Promise.resolve(fn(req, res)).catch((error: any) => {
@@ -2093,6 +2203,8 @@ export function registerNovaMailRoutes(app: Express, deps: NovaMailDeps): {
 
   app.get('/api/novamail/status', deps.requireAuth, wrap(async (_req, res) => {
     const counts = await store.counts();
+    const mailSettings = await loadMailSettings(deps.pool, process.env);
+    const relayOn = effectiveRelayEnabled(mailSettings, process.env);
     const listener = (handle: MailServerHandle, envName: string) => ({
       state: handle.listening ? 'listening' : 'not-enabled',
       port: handle.listening ? handle.port : null,
@@ -2121,8 +2233,12 @@ export function registerNovaMailRoutes(app: Express, deps: NovaMailDeps): {
           : { state: 'not-enabled', enforce: false,
               detail: 'Set NOVAMAIL_INBOUND_AUTH=1 to evaluate SPF/DKIM/DMARC on inbound mail; NOVAMAIL_DMARC_ENFORCE=1 also enforces DMARC policy' },
         outboundRelay: {
-          state: relayEnabled ? 'enabled' : 'not-enabled',
-          enable: 'Set NOVAMAIL_RELAY=1 and restart; queued mail then delivers to recipient MX hosts',
+          state: relayOn ? 'enabled' : 'not-enabled',
+          mode: mailSettings.mode,
+          smartHost: mailSettings.mode === 'smarthost'
+            ? { host: mailSettings.host, port: mailSettings.port, security: mailSettings.security }
+            : null,
+          enable: 'Enable the relay in Settings > Mail, or set NOVAMAIL_RELAY=1; queued mail then delivers via the smart host or recipient MX hosts',
           queued: counts.queued,
           starttls: 'opportunistic when the MX advertises it; failed TLS keeps mail queued, never plaintext downgrade',
         },
@@ -2176,12 +2292,102 @@ export function registerNovaMailRoutes(app: Express, deps: NovaMailDeps): {
   app.post('/api/novamail/queue/:id/retry', deps.requireAdmin, wrap(async (req, res) => {
     const ok = await store.retryQueue(String(req.params.id));
     if (!ok) return res.status(404).json({ error: 'Queue item not found' });
-    res.json({ ok: true, note: relayEnabled ? 'Will retry on the next relay pass' : 'Queued; relay is not enabled (NOVAMAIL_RELAY=1)' });
+    const { enabled } = await relayDeps();
+    res.json({ ok: true, note: enabled ? 'Will retry on the next relay pass' : 'Queued; relay is not enabled (Settings > Mail or NOVAMAIL_RELAY=1)' });
   }));
 
   app.post('/api/novamail/relay/run', deps.requireAdmin, wrap(async (_req, res) => {
-    const result = await runRelayOnce(store, { dkim: dkimConfig.dkim });
+    const { deps: rd } = await relayDeps();
+    const result = await runRelayOnce(store, rd);
     res.json(result);
+  }));
+
+  // ---- Settings > Mail: SMTP GUI, discovery, templates, test send ----
+  // Admin only. Password is write-only (encrypted at rest, never
+  // returned). NovaCloud branding only; Nova Horizon is the suite.
+  app.get('/api/novamail/settings', deps.requireAdmin, wrap(async (_req, res) => {
+    const settings = await loadMailSettings(deps.pool, process.env);
+    res.json(publicMailSettings(settings, process.env));
+  }));
+
+  app.put('/api/novamail/settings', deps.requireAdmin, wrap(async (req, res) => {
+    const existing = await loadMailSettings(deps.pool, process.env);
+    const verdict = validateMailSettings(req.body || {}, existing,
+      String(process.env.SESSION_SECRET || ''));
+    if (!verdict.ok) return res.status(400).json({ error: (verdict as { errors: string[] }).errors.join('; ') });
+    await saveMailSettings(deps.pool, verdict.settings);
+    res.json(publicMailSettings(verdict.settings, process.env));
+  }));
+
+  app.post('/api/novamail/settings/discover', deps.requireAdmin, wrap(async (req, res) => {
+    const email = String(req.body?.email || '').trim();
+    if (!isEmailAddress(email)) {
+      return res.status(400).json({ error: 'Enter a valid email address to discover mail settings' });
+    }
+    res.json(await discoverMailSettings(email));
+  }));
+
+  app.post('/api/novamail/settings/preview', deps.requireAdmin, wrap(async (req, res) => {
+    const settings = await loadMailSettings(deps.pool, process.env);
+    const id = (['password_reset', 'email_verify', 'test'].includes(String(req.body?.template))
+      ? req.body.template : 'test') as MailTemplateId;
+    const template = req.body?.subject || req.body?.body
+      ? { subject: String(req.body.subject || settings.templates[id].subject),
+          body: String(req.body.body || settings.templates[id].body) }
+      : settings.templates[id];
+    const base = String(process.env.NOVA_PUBLIC_URL || 'https://novacloud.example').replace(/\/$/, '');
+    res.json(renderMailTemplate(template, {
+      name: 'Sample User', link: `${base}/?sampleToken=preview-only`,
+      expiry: 'This link expires in 30 minutes and can be used once.',
+    }, settings.footer));
+  }));
+
+  app.post('/api/novamail/settings/test', deps.requireAdmin, wrap(async (req, res) => {
+    const to = String(req.body?.to || '').trim().toLowerCase();
+    if (!isEmailAddress(to)) return res.status(400).json({ error: 'Enter a valid test recipient address' });
+    const settings = await loadMailSettings(deps.pool, process.env);
+    if (!settings.fromAddress) {
+      return res.status(400).json({ error: 'Set a From address in Settings > Mail first', state: 'not_configured' });
+    }
+    const rendered = renderMailTemplate(settings.templates.test,
+      { name: to }, settings.footer);
+    const raw = buildRawMail({
+      fromName: settings.fromName, fromAddress: settings.fromAddress,
+      to, subject: rendered.subject, text: rendered.text, html: rendered.html,
+    });
+    const finish = async (ok: boolean, error: string | null, note: string) => {
+      const updated = { ...settings, lastTestAt: new Date().toISOString(),
+        lastTestOk: ok, lastTestError: error };
+      await saveMailSettings(deps.pool, updated).catch(() => undefined);
+      res.json({ ok, note, state: ok ? 'verified' : 'failed', error });
+    };
+    if (settings.mode === 'smarthost') {
+      if (!settings.host) return res.status(400).json({ error: 'Set the smart-host host first', state: 'not_configured' });
+      try {
+        await deliverViaSmartHost(
+          { id: 'test', envelopeFrom: settings.fromAddress, recipient: to,
+            raw: Buffer.from(raw), status: 'queued', attempts: 0,
+            lastError: null, nextAttemptAt: new Date(), createdAt: new Date() } as QueuedMail,
+          { host: settings.host, port: settings.port, security: settings.security,
+            username: settings.username || undefined,
+            password: smartHostPassword(settings, String(process.env.SESSION_SECRET || '')) || undefined },
+          { dkim: dkimConfig.dkim });
+        return finish(true, null, 'Test message accepted by the smart host');
+      } catch (error: any) {
+        return finish(false, String(error?.message || error).slice(0, 500),
+          'Test message was not accepted by the smart host');
+      }
+    }
+    // MX mode: queue honestly; verified only means a relay accepted
+    // it, which a queued message has not proven yet.
+    await deps.pool.query(
+      'INSERT INTO mail_outbound_queue (envelope_from, recipient, raw) VALUES ($1, $2, $3)',
+      [settings.fromAddress, to, Buffer.from(raw)]);
+    const { enabled } = await relayDeps();
+    res.json({ ok: true, state: 'configured_unverified',
+      note: enabled
+        ? 'Test message queued; the relay will deliver it to the recipient MX'
+        : 'Test message queued; enable the relay in Settings > Mail to deliver it' });
   }));
 
   return { smtp, submission, imap, smtps, imaps, pop3, pop3s, relayEnabled, store };
