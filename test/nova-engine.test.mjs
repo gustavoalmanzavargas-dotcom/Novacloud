@@ -46,3 +46,21 @@ test('rate limiter eviction is fail-closed: fresh-key flood cannot reset a spent
   assert.equal(rl.size, 2);                 // bound holds
   assert.equal(rl.allow('victim'), false);  // victim quota NOT reset by the flood
 });
+
+test('relay passes serialize through BoundedPipeline; overlap is busy, never raced', async () => {
+  const { runRelayPass, novaEngineStats } = await import('../server/novaAdapter.ts');
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const order = [];
+  const first = runRelayPass(async () => { order.push('first-start'); await gate; order.push('first-end'); return { attempted: 1 }; });
+  const second = runRelayPass(async () => { order.push('second'); return { attempted: 2 }; });
+  const third = await runRelayPass(async () => ({ attempted: 3 }));
+  assert.deepEqual(third, { skipped: true, reason: 'relay_pass_busy' });
+  release();
+  assert.deepEqual(await first, { skipped: false, result: { attempted: 1 } });
+  assert.deepEqual(await second, { skipped: false, result: { attempted: 2 } });
+  assert.deepEqual(order, ['first-start', 'first-end', 'second']);
+  const stats = novaEngineStats().relayPipeline;
+  assert.equal(stats.completed, 2);
+  assert.equal(stats.rejected, 1);
+});

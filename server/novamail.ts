@@ -46,6 +46,7 @@ import {
   parseSequenceSet, parseSmtpPath,
 } from './novamailCore.ts';
 import { evaluateInboundAuth, type MailAuthResolver } from './mailAuth.ts';
+import { runRelayPass } from './novaAdapter.ts';
 import {
   buildRawMail, discoverMailSettings, effectiveRelayEnabled, isEmailAddress,
   loadMailSettings, publicMailSettings, renderMailTemplate, saveMailSettings,
@@ -2188,9 +2189,13 @@ export function registerNovaMailRoutes(app: Express, deps: NovaMailDeps): {
     };
   };
   const relayTimer = setInterval(() => {
-    relayDeps().then(({ enabled, deps: rd }) => {
+    relayDeps().then(async ({ enabled, deps: rd }) => {
       if (!enabled) return undefined;
-      return runRelayOnce(store, rd);
+      // Serialized through the Nova Engine bounded pipeline: an
+      // overlapping pass is skipped, never raced against the queue.
+      const outcome = await runRelayPass(() => runRelayOnce(store, rd));
+      if (outcome.skipped) console.error('[novamail] relay pass skipped: previous pass still running');
+      return outcome;
     }).catch((error) => console.error('[novamail] relay pass failed:', error.message));
   }, 60_000);
   relayTimer.unref();
@@ -2298,8 +2303,11 @@ export function registerNovaMailRoutes(app: Express, deps: NovaMailDeps): {
 
   app.post('/api/novamail/relay/run', deps.requireAdmin, wrap(async (_req, res) => {
     const { deps: rd } = await relayDeps();
-    const result = await runRelayOnce(store, rd);
-    res.json(result);
+    const outcome = await runRelayPass(() => runRelayOnce(store, rd));
+    if (outcome.skipped === true) {
+      return res.status(409).json({ error: 'A relay pass is already running; queued mail will be picked up by it or the next pass' });
+    }
+    return res.json(outcome.result);
   }));
 
   // ---- Settings > Mail: SMTP GUI, discovery, templates, test send ----

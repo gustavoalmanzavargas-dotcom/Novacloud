@@ -22,8 +22,14 @@ Engine and does not integrate it. UI design is unchanged.
   the account is still active and reads its current role on every
   request without a database query each time; IAM role/active edits
   invalidate immediately. The `viewer` role is read-only API-wide.
+- **Mail relay pipeline**: outbound relay passes (60s timer and manual
+  `POST /api/novamail/relay/run`) run through `BoundedPipeline`,
+  concurrency 1 with one queued follow-up. Overlapping passes are
+  rejected honestly (timer skips, manual run gets HTTP 409) instead of
+  racing the same due queue items and double-delivering; queue items
+  are read without a claim, so serialization is the guard.
 - **Real stats**: `GET /api/health` includes `novaEngine` with the engine
-  version and live limiter/cache counters.
+  version and live limiter/cache/relay-pipeline counters.
 - Sessions regenerate on login; the session cookie is httpOnly,
   SameSite=Lax, and Secure automatically on HTTPS (own domain /
   Cloudflare Tunnel) while staying usable on LAN HTTP
@@ -32,8 +38,9 @@ Engine and does not integrate it. UI design is unchanged.
 
 ## Not yet adopted (next, in order)
 
-- `BoundedPipeline` for job dispatch, `NovaScheduler` for sync/backup
-  schedules — one hot path at a time, benchmarked.
+- `BoundedPipeline` for general job dispatch (mail relay passes are
+  adopted, above), `NovaScheduler` for sync/backup schedules — one hot
+  path at a time, benchmarked.
 - Native Rust/C/Go components: no Node binding exists yet; the measured
   native wins apply when those paths are adopted with a real binding.
 

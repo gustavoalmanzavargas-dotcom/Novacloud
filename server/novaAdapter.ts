@@ -16,9 +16,12 @@
 // 4. NovaCache for session-user lookups (15s TTL): requireAuth re-checks
 //    that the account still exists, is active, and what its role is,
 //    without a database query on every request. Invalidated on IAM edits.
+// 5. BoundedPipeline for outbound mail relay passes: concurrency 1,
+//    one queued follow-up, further passes rejected honestly instead of
+//    racing the same due queue items and double-delivering.
 import type { NextFunction, Request, Response } from 'express';
 // @ts-ignore -- vendored compiled engine; types ship beside it in dist/
-import { RateLimiter, NovaCache, NOVA_ENGINE_VERSION } from '../vendor/nova-engine/dist/index.js';
+import { RateLimiter, NovaCache, BoundedPipeline, QueueFullError, NOVA_ENGINE_VERSION } from '../vendor/nova-engine/dist/index.js';
 
 export const loginLimiter = new RateLimiter({
   capacity: 10,
@@ -95,6 +98,33 @@ export function invalidateSessionUser(userId: string): void {
   sessionUserCache.invalidate(userId);
 }
 
+
+// Outbound mail relay passes through a bounded pipeline. runRelayOnce
+// reads due queue items without claiming them, so overlapping passes
+// (60s timer + manual POST /api/novamail/relay/run) could deliver the
+// same message twice. Concurrency 1 serializes passes; capacity 1 lets
+// one follow-up pass queue (it picks up mail queued meanwhile); any
+// further pass is rejected as busy, never silently overlapped.
+interface RelayJob { pass: () => Promise<unknown>; result?: unknown }
+export const relayPipeline: any = new BoundedPipeline({
+  name: 'novacloud-mail-relay',
+  concurrency: 1,
+  capacity: 1,
+  backpressure: 'reject',
+  handler: async (job: RelayJob) => { job.result = await job.pass(); },
+});
+export async function runRelayPass<T>(pass: () => Promise<T>):
+  Promise<{ skipped: false; result: T } | { skipped: true; reason: 'relay_pass_busy' }> {
+  const job: RelayJob = { pass: pass as () => Promise<unknown> };
+  try {
+    await relayPipeline.submit(job);
+  } catch (error) {
+    if (error instanceof QueueFullError) return { skipped: true, reason: 'relay_pass_busy' };
+    throw error;
+  }
+  return { skipped: false, result: job.result as T };
+}
+
 // Real counters from the running limiters/caches for /api/health.
 export function novaEngineStats() {
   return {
@@ -116,5 +146,6 @@ export function novaEngineStats() {
     },
     clusterCache: clusterCache.stats(),
     sessionUserCache: sessionUserCache.stats(),
+    relayPipeline: relayPipeline.snapshot(),
   };
 }
