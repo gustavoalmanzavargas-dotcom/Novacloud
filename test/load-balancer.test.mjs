@@ -1,0 +1,103 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import net from 'node:net';
+import { validateLoadBalancer } from '../server/infraCore.ts';
+import { startLoadBalancer } from '../server/loadBalancer.ts';
+
+function backend(name) {
+  const server = net.createServer((socket) => {
+    socket.on('data', () => socket.end(name));
+  });
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port }));
+  });
+}
+
+function request(port) {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect({ host: '127.0.0.1', port }, () => socket.write('ping'));
+    let data = '';
+    socket.on('data', (chunk) => { data += chunk; });
+    socket.on('end', () => resolve(data));
+    socket.on('error', reject);
+    socket.setTimeout(5000, () => reject(new Error('request timed out')));
+  });
+}
+
+test('load balancer: round-robin across real backends, health tracked', async () => {
+  const a = await backend('a');
+  const b = await backend('b');
+  const config = validateLoadBalancer({
+    name: 'web', listenerPort: 18080,
+    targets: [
+      { ip: '127.0.0.1', port: a.port },
+      { ip: '127.0.0.1', port: b.port },
+    ],
+    healthCheck: { intervalSeconds: 60, timeoutSeconds: 2, unhealthyThreshold: 1, healthyThreshold: 1 },
+  });
+  // Ephemeral listener: bind port 0 through a config override is not
+  // allowed by validation (1-65535), so grab a free port first.
+  const probe = await backend('probe');
+  config.listenerPort = probe.port;
+  await new Promise((resolve) => probe.server.close(resolve));
+
+  const lb = await startLoadBalancer(config, '127.0.0.1');
+  try {
+    await lb.checkHealthNow();
+    assert.deepEqual(lb.targets.map((t) => t.health), ['healthy', 'healthy']);
+    const answers = [
+      await request(config.listenerPort),
+      await request(config.listenerPort),
+      await request(config.listenerPort),
+      await request(config.listenerPort),
+    ];
+    assert.deepEqual(answers, ['a', 'b', 'a', 'b']);
+    assert.equal(lb.totalConnections, 4);
+    assert.deepEqual(lb.targets.map((t) => t.connections), [2, 2]);
+  } finally {
+    await lb.close();
+    a.server.close();
+    b.server.close();
+  }
+});
+
+test('load balancer: dead target marked unhealthy and skipped', async () => {
+  const alive = await backend('alive');
+  const dead = await backend('dead');
+  const deadPort = dead.port;
+  await new Promise((resolve) => dead.server.close(resolve));
+  const probe = await backend('probe');
+  const listenerPort = probe.port;
+  await new Promise((resolve) => probe.server.close(resolve));
+
+  const config = validateLoadBalancer({
+    name: 'web', listenerPort,
+    targets: [
+      { ip: '127.0.0.1', port: deadPort },
+      { ip: '127.0.0.1', port: alive.port },
+    ],
+    healthCheck: { intervalSeconds: 60, timeoutSeconds: 2, unhealthyThreshold: 1, healthyThreshold: 1 },
+  });
+  const lb = await startLoadBalancer(config, '127.0.0.1');
+  try {
+    await lb.checkHealthNow();
+    assert.equal(lb.targets[0].health, 'unhealthy');
+    assert.ok(lb.targets[0].lastError);
+    assert.equal(lb.targets[1].health, 'healthy');
+    assert.equal(await request(listenerPort), 'alive');
+    assert.equal(await request(listenerPort), 'alive');
+    assert.equal(lb.targets[0].connections, 0);
+  } finally {
+    await lb.close();
+    alive.server.close();
+  }
+});
+
+test('load balancer: bind failure rejects instead of faking success', async () => {
+  const config = validateLoadBalancer({
+    name: 'web', listenerPort: 18081,
+    targets: [{ ip: '127.0.0.1', port: 9 }],
+  });
+  // 192.0.2.1 (TEST-NET) is not an address on this host.
+  await assert.rejects(startLoadBalancer(config, '192.0.2.1'));
+});

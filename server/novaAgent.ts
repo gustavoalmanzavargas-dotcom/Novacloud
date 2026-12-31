@@ -13,9 +13,11 @@ import {
   parseQmpReply, renderContainerNetworkUnit,
   qmpCapabilitiesLine, qmpCommandLine, renderDnsmasqConfig,
   renderFloatingNft, renderNftables, validateContainerResize,
-  validateDhcpConfig, validateFirewallRule, validateVmResize,
-  type DhcpConfig, type FirewallRule,
+  validateDhcpConfig, validateFirewallRule, validateLoadBalancer,
+  validateVmResize,
+  type DhcpConfig, type FirewallRule, type LoadBalancerConfig,
 } from './infraCore';
+import { startLoadBalancer, type RunningLoadBalancer } from './loadBalancer';
 
 type IpAllocation = {
   ip: string;
@@ -34,6 +36,15 @@ type FloatingIp = {
   status: 'allocated' | 'associated';
   networkId?: string;
   fixedIp?: string;
+  applied?: { applied: boolean; detail: string; at: string };
+  createdAt: string;
+  updatedAt: string;
+};
+
+type NovaLoadBalancer = LoadBalancerConfig & {
+  id: string;
+  networkId: string;
+  listenAddress: string; // tenant gateway the proxy binds (internal LB)
   applied?: { applied: boolean; detail: string; at: string };
   createdAt: string;
   updatedAt: string;
@@ -150,11 +161,12 @@ const appsDir = path.join(stateDir, 'apps');
 const appSourcesDir = path.join(stateDir, 'app-sources');
 const containersDir = path.join(stateDir, 'containers');
 const floatingDir = path.join(stateDir, 'floating-ips');
+const loadBalancersDir = path.join(stateDir, 'load-balancers');
 const containerRootsDir = path.join(stateDir, 'container-roots');
 const runDir = process.env.NOVA_AGENT_RUN_DIR || '/run/novacloud-agent';
 const defaultBridge = process.env.NOVA_AGENT_BRIDGE || 'novabr0';
 
-for (const dir of [stateDir, instancesDir, imagesDir, disksDir, networksDir, volumesDir, appsDir, appSourcesDir, containersDir, floatingDir, containerRootsDir, runDir]) fs.mkdirSync(dir, { recursive: true });
+for (const dir of [stateDir, instancesDir, imagesDir, disksDir, networksDir, volumesDir, appsDir, appSourcesDir, containersDir, floatingDir, loadBalancersDir, containerRootsDir, runDir]) fs.mkdirSync(dir, { recursive: true });
 
 function requireToken(req: express.Request, res: express.Response, next: express.NextFunction) {
   if (!token || req.headers.authorization !== `Bearer ${token}`) {
@@ -576,6 +588,7 @@ function hostFacts() {
       tapNetworking: canUseTapBridge(defaultBridge),
       dhcpServer: commandExists('dnsmasq'),
       floatingIpNat: commandExists('nft'),
+      loadBalancer: true, // agent TCP proxy; binds the tenant gateway
       nftables: commandExists('nft'),
       iproute2: commandExists('ip'),
       bridge: defaultBridge,
@@ -668,6 +681,7 @@ function releaseAllocation(network: NovaNetwork, ip: string) {
     saveNetwork(network);
     refreshDhcp(network);
     disassociateFloatingForFixed(network.id, ip);
+    removeLoadBalancerTarget(network.id, ip);
   }
   return network.allocations.length !== before;
 }
@@ -680,7 +694,10 @@ function releaseOwnerAllocations(ownerId: string) {
       network.allocations = allocations.filter((item) => item.ownerId !== ownerId);
       saveNetwork(network);
       refreshDhcp(network);
-      for (const item of released) disassociateFloatingForFixed(network.id, item.ip);
+      for (const item of released) {
+        disassociateFloatingForFixed(network.id, item.ip);
+        removeLoadBalancerTarget(network.id, item.ip);
+      }
     }
   }
 }
@@ -817,6 +834,108 @@ function disassociateFloatingForFixed(networkId: string, fixedIp: string) {
     }
   }
   if (changed) applyFloating();
+}
+
+// --- Load balancers (internal TCP proxy on the tenant gateway) ------------
+
+const runningLoadBalancers = new Map<string, RunningLoadBalancer>();
+
+function loadBalancerFile(id: string) { return jsonFile(loadBalancersDir, id); }
+function listLoadBalancers(): NovaLoadBalancer[] {
+  return listJson<NovaLoadBalancer>(loadBalancersDir);
+}
+function saveLoadBalancer(item: NovaLoadBalancer) {
+  item.updatedAt = new Date().toISOString();
+  saveJson(loadBalancerFile(item.id), item);
+}
+
+/** Stored record + live runtime state (health/counters are runtime
+ *  only; a stopped proxy reports health unknown, never invented). */
+function loadBalancerView(item: NovaLoadBalancer) {
+  const running = runningLoadBalancers.get(item.id);
+  return {
+    ...item,
+    running: Boolean(running),
+    totalConnections: running?.totalConnections ?? 0,
+    refusedNoHealthyTarget: running?.refusedNoHealthyTarget ?? 0,
+    targetStates: item.targets.map((target) => {
+      const state = running?.targets.find(
+        (entry) => entry.ip === target.ip && entry.port === target.port);
+      return state ? { ...state } : {
+        ip: target.ip, port: target.port, health: 'unknown' as const,
+        consecutiveSuccesses: 0, consecutiveFailures: 0, connections: 0,
+        connectFailures: 0, lastCheckedAt: null, lastError: null,
+      };
+    }),
+  };
+}
+
+async function stopLoadBalancer(id: string) {
+  const running = runningLoadBalancers.get(id);
+  if (running) {
+    runningLoadBalancers.delete(id);
+    await running.close();
+  }
+}
+
+/** (Re)start the proxy for one record. Honest applied:false when the
+ *  network has no bridge, the LB is disabled, it has no targets left,
+ *  or the gateway address cannot be bound on this host. */
+async function applyLoadBalancer(item: NovaLoadBalancer) {
+  await stopLoadBalancer(item.id);
+  const at = new Date().toISOString();
+  const done = (applied: boolean, detail: string) => {
+    item.applied = { applied, detail, at };
+    saveLoadBalancer(item);
+    return item.applied;
+  };
+  if (!item.enabled) {
+    return done(false, 'Load balancer is disabled; configuration stored only.');
+  }
+  if (!item.targets.length) {
+    return done(false, 'Load balancer has no targets left (their allocations were released); not listening.');
+  }
+  let network: NovaNetwork;
+  try {
+    network = readNetwork(item.networkId);
+  } catch {
+    return done(false, 'Load balancer network no longer exists; not listening.');
+  }
+  if (network.mode !== 'bridge' || network.bridge === 'user') {
+    return done(false, 'Load balancer stored but not listening: this network has no Linux bridge (QEMU user NAT mode), so the gateway address is not on this host.');
+  }
+  item.listenAddress = network.gateway;
+  try {
+    const running = await startLoadBalancer(item, network.gateway);
+    runningLoadBalancers.set(item.id, running);
+    return done(true,
+      `Listening on ${network.gateway}:${item.listenerPort} (internal), `
+      + `round-robin to ${item.targets.length} target(s) with TCP health checks.`);
+  } catch (error) {
+    return done(false,
+      `Load balancer stored but not listening: cannot bind ${network.gateway}:${item.listenerPort} `
+      + `(${error instanceof Error ? error.message : 'bind failed'}).`);
+  }
+}
+
+/** A released allocation stops being a target everywhere it was used. */
+function removeLoadBalancerTarget(networkId: string, ip: string) {
+  for (const item of listLoadBalancers()) {
+    if (item.networkId !== networkId) continue;
+    const before = item.targets.length;
+    item.targets = item.targets.filter((target) => target.ip !== ip);
+    if (item.targets.length !== before) {
+      saveLoadBalancer(item);
+      void applyLoadBalancer(item);
+    }
+  }
+}
+
+/** Restore enabled load balancers after an agent restart. */
+async function restoreLoadBalancers() {
+  for (const item of listLoadBalancers()) {
+    if (item.enabled) await applyLoadBalancer(item);
+  }
 }
 
 function applyFirewall(network: NovaNetwork) {
@@ -1556,6 +1675,90 @@ app.delete('/v1/floating-ips/:id', (req, res) => {
   }
 });
 
+app.get('/v1/load-balancers', (_req, res) => {
+  res.json(listLoadBalancers().map(loadBalancerView));
+});
+
+app.post('/v1/load-balancers', async (req, res) => {
+  try {
+    const config = validateLoadBalancer(req.body);
+    const network = readNetwork(String(req.body?.networkId || ''));
+    for (const target of config.targets) {
+      if (!(network.allocations || []).some((alloc) => alloc.ip === target.ip)) {
+        return res.status(409).json({
+          error: `${target.ip} is not an allocated address in network ${network.name}; allocate it first`,
+        });
+      }
+    }
+    const clash = listLoadBalancers().find((other) => other.networkId === network.id
+      && other.listenerPort === config.listenerPort && other.enabled && config.enabled);
+    if (clash) {
+      return res.status(409).json({
+        error: `Load balancer ${clash.name} already listens on ${network.gateway}:${config.listenerPort}`,
+      });
+    }
+    const item: NovaLoadBalancer = {
+      ...config,
+      id: crypto.randomUUID(),
+      networkId: network.id,
+      listenAddress: network.gateway,
+      createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+    };
+    saveLoadBalancer(item);
+    await applyLoadBalancer(item);
+    res.status(201).json(loadBalancerView(readJson<NovaLoadBalancer>(loadBalancerFile(item.id))));
+  } catch (error) {
+    res.status(409).json({ error: error instanceof Error ? error.message : 'Load balancer creation failed' });
+  }
+});
+
+app.put('/v1/load-balancers/:id', async (req, res) => {
+  try {
+    const current = readJson<NovaLoadBalancer>(loadBalancerFile(req.params.id));
+    const config = validateLoadBalancer({
+      name: req.body?.name ?? current.name,
+      listenerPort: req.body?.listenerPort ?? current.listenerPort,
+      targets: req.body?.targets ?? current.targets,
+      healthCheck: req.body?.healthCheck ?? current.healthCheck,
+      enabled: req.body?.enabled ?? current.enabled,
+    });
+    const network = readNetwork(current.networkId);
+    for (const target of config.targets) {
+      if (!(network.allocations || []).some((alloc) => alloc.ip === target.ip)) {
+        return res.status(409).json({
+          error: `${target.ip} is not an allocated address in network ${network.name}; allocate it first`,
+        });
+      }
+    }
+    const clash = listLoadBalancers().find((other) => other.id !== current.id
+      && other.networkId === network.id
+      && other.listenerPort === config.listenerPort && other.enabled && config.enabled);
+    if (clash) {
+      return res.status(409).json({
+        error: `Load balancer ${clash.name} already listens on ${network.gateway}:${config.listenerPort}`,
+      });
+    }
+    const item: NovaLoadBalancer = { ...current, ...config };
+    saveLoadBalancer(item);
+    await applyLoadBalancer(item);
+    res.json(loadBalancerView(readJson<NovaLoadBalancer>(loadBalancerFile(item.id))));
+  } catch (error) {
+    res.status(409).json({ error: error instanceof Error ? error.message : 'Load balancer update failed' });
+  }
+});
+
+app.delete('/v1/load-balancers/:id', async (req, res) => {
+  try {
+    const target = loadBalancerFile(req.params.id);
+    readJson<NovaLoadBalancer>(target);
+    await stopLoadBalancer(req.params.id);
+    fs.unlinkSync(target);
+    res.status(204).end();
+  } catch (error) {
+    res.status(404).json({ error: error instanceof Error ? error.message : 'Load balancer not found' });
+  }
+});
+
 app.post('/v1/networks', (req, res) => {
   try {
     const name = String(req.body?.name || '').trim();
@@ -1621,6 +1824,9 @@ app.delete('/v1/networks/:id', (req, res) => {
     if (inUse) return res.status(409).json({ error: 'Network is attached to one or more running or configured instances' });
     if ((network.allocations || []).length) {
       return res.status(409).json({ error: 'Network still has IP allocations; release them before deleting it' });
+    }
+    if (listLoadBalancers().some((item) => item.networkId === network.id)) {
+      return res.status(409).json({ error: 'Network still has load balancers; delete them before deleting it' });
     }
     if (listFloating().some((item) => item.status === 'associated' && item.networkId === network.id)) {
       return res.status(409).json({ error: 'Network still has associated floating IPs; disassociate them before deleting it' });
@@ -1894,4 +2100,5 @@ app.get('/v1/apps/:id/logs', (req, res) => {
 
 app.listen(port, bind, () => {
   console.log(`Nova Agent listening on ${bind}:${port}`);
+  void restoreLoadBalancers();
 });

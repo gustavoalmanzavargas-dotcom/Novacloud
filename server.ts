@@ -2245,6 +2245,53 @@ app.delete('/api/networking/floating-ips/:id', requireAuth, async (req, res) => 
   }
 });
 
+app.get('/api/networking/load-balancers', requireAuth, async (_req, res) => {
+  try {
+    res.json(await novaAgentRequest('/v1/load-balancers'));
+  } catch (error) {
+    res.status(502).json({ error: error instanceof Error ? error.message : 'Unable to load load balancers' });
+  }
+});
+
+app.post('/api/networking/load-balancers', requireAuth, async (req, res) => {
+  try {
+    const item = await novaAgentRequest('/v1/load-balancers', 'POST', {
+      networkId: req.body?.networkId, name: req.body?.name,
+      listenerPort: req.body?.listenerPort, targets: req.body?.targets,
+      healthCheck: req.body?.healthCheck, enabled: req.body?.enabled,
+    }, 60000);
+    await syncNovaAgentInventory();
+    res.status(201).json(item);
+  } catch (error) {
+    res.status(502).json({ error: error instanceof Error ? error.message : 'Load balancer creation failed' });
+  }
+});
+
+app.put('/api/networking/load-balancers/:id', requireAuth, async (req, res) => {
+  try {
+    const item = await novaAgentRequest(
+      `/v1/load-balancers/${encodeURIComponent(req.params.id)}`, 'PUT', {
+        name: req.body?.name, listenerPort: req.body?.listenerPort,
+        targets: req.body?.targets, healthCheck: req.body?.healthCheck,
+        enabled: req.body?.enabled,
+      }, 60000);
+    await syncNovaAgentInventory();
+    res.json(item);
+  } catch (error) {
+    res.status(502).json({ error: error instanceof Error ? error.message : 'Load balancer update failed' });
+  }
+});
+
+app.delete('/api/networking/load-balancers/:id', requireAuth, async (req, res) => {
+  try {
+    await novaAgentRequest(`/v1/load-balancers/${encodeURIComponent(req.params.id)}`, 'DELETE');
+    await syncNovaAgentInventory();
+    res.status(204).end();
+  } catch (error) {
+    res.status(502).json({ error: error instanceof Error ? error.message : 'Load balancer deletion failed' });
+  }
+});
+
 app.get('/api/storage/devices', requireAuth, async (_req, res) => {
   try {
     res.json(await novaAgentRequest('/v1/storage/devices'));

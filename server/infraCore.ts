@@ -507,3 +507,109 @@ export function renderFloatingNft(mappings: FloatingMapping[]): string {
   lines.push('  }', '}', '');
   return lines.join('\n');
 }
+
+// --- Load balancers (internal TCP, round-robin + health checks) ------------
+// An internal load balancer listens on the tenant network's gateway
+// address (the bridge address guests already route to) and proxies TCP
+// round-robin to IPAM-allocated targets on that network. The agent owns
+// the real proxy + TCP health checks (server/loadBalancer.ts); this core
+// only validates the shape and picks targets. No public VIP is claimed:
+// a floating IP cannot point at the gateway (it is not an allocation),
+// so external exposure stays floating-IP-to-one-fixed-address for now.
+
+export interface LoadBalancerTarget { ip: string; port: number }
+export interface LoadBalancerHealthCheck {
+  intervalSeconds: number;
+  timeoutSeconds: number;
+  unhealthyThreshold: number;
+  healthyThreshold: number;
+}
+export interface LoadBalancerConfig {
+  name: string;
+  listenerPort: number;
+  targets: LoadBalancerTarget[];
+  healthCheck: LoadBalancerHealthCheck;
+  enabled: boolean;
+}
+
+export function validateLoadBalancer(input: any): LoadBalancerConfig {
+  const name = String(input?.name || '').trim();
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(name)) {
+    throw new Error('Load balancer name must be 1-63 chars: letters, digits, dot, dash, underscore');
+  }
+  const listenerPort = Number(input?.listenerPort);
+  if (!Number.isInteger(listenerPort) || listenerPort < 1 || listenerPort > 65535) {
+    throw new Error('Load balancer listener port must be between 1 and 65535');
+  }
+  const rawTargets = input?.targets;
+  if (!Array.isArray(rawTargets) || rawTargets.length < 1 || rawTargets.length > 32) {
+    throw new Error('Load balancer needs 1-32 targets');
+  }
+  const seen = new Set<string>();
+  const targets = rawTargets.map((raw: any) => {
+    const ip = String(raw?.ip || '').trim();
+    ipToInt(ip); // throws on malformed
+    const port = raw?.port === undefined || raw?.port === null || raw?.port === ''
+      ? listenerPort : Number(raw.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error(`Load balancer target port for ${ip} must be between 1 and 65535`);
+    }
+    const key = `${ip}:${port}`;
+    if (seen.has(key)) throw new Error(`Duplicate load balancer target ${key}`);
+    seen.add(key);
+    return { ip, port };
+  });
+  const hc = input?.healthCheck || {};
+  const healthCheck: LoadBalancerHealthCheck = {
+    intervalSeconds: hc.intervalSeconds === undefined ? 10 : Number(hc.intervalSeconds),
+    timeoutSeconds: hc.timeoutSeconds === undefined ? 3 : Number(hc.timeoutSeconds),
+    unhealthyThreshold: hc.unhealthyThreshold === undefined ? 2 : Number(hc.unhealthyThreshold),
+    healthyThreshold: hc.healthyThreshold === undefined ? 1 : Number(hc.healthyThreshold),
+  };
+  if (!Number.isInteger(healthCheck.intervalSeconds)
+    || healthCheck.intervalSeconds < 2 || healthCheck.intervalSeconds > 300) {
+    throw new Error('Health check interval must be between 2 and 300 seconds');
+  }
+  if (!Number.isInteger(healthCheck.timeoutSeconds)
+    || healthCheck.timeoutSeconds < 1 || healthCheck.timeoutSeconds > 30
+    || healthCheck.timeoutSeconds >= healthCheck.intervalSeconds) {
+    throw new Error('Health check timeout must be 1-30 seconds and below the interval');
+  }
+  if (!Number.isInteger(healthCheck.unhealthyThreshold)
+    || healthCheck.unhealthyThreshold < 1 || healthCheck.unhealthyThreshold > 10
+    || !Number.isInteger(healthCheck.healthyThreshold)
+    || healthCheck.healthyThreshold < 1 || healthCheck.healthyThreshold > 10) {
+    throw new Error('Health check thresholds must be between 1 and 10');
+  }
+  return {
+    name,
+    listenerPort,
+    targets,
+    healthCheck,
+    enabled: input?.enabled === undefined ? true : Boolean(input.enabled),
+  };
+}
+
+export type LoadBalancerTargetHealth = 'unknown' | 'healthy' | 'unhealthy';
+
+/**
+ * Round-robin pick: starting at cursor, return the first target that is
+ * not known-unhealthy (unknown targets are tried — health checks have
+ * not judged them yet, and a connect failure retries the next target),
+ * plus the cursor for the next pick. Null when every target is
+ * unhealthy or there are no targets.
+ */
+export function pickLoadBalancerTarget(
+  health: LoadBalancerTargetHealth[],
+  cursor: number,
+): { index: number; nextCursor: number } | null {
+  if (!health.length) return null;
+  const start = ((Math.floor(cursor) % health.length) + health.length) % health.length;
+  for (let offset = 0; offset < health.length; offset += 1) {
+    const index = (start + offset) % health.length;
+    if (health[index] !== 'unhealthy') {
+      return { index, nextCursor: (index + 1) % health.length };
+    }
+  }
+  return null;
+}
