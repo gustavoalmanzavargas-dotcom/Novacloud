@@ -8,8 +8,9 @@ import http from 'http';
 import https from 'https';
 import net from 'net';
 import {
-  allocateFloatingIp, allocateIp, cidrsOverlap, evaluateVolumeAttach,
-  normalizeMac, parseCidr, parseFloatingPool, parseQmpReply,
+  allocateFloatingIp, allocateIp, cidrsOverlap, deriveMac,
+  evaluateVolumeAttach, normalizeMac, parseCidr, parseFloatingPool,
+  parseQmpReply, renderContainerNetworkUnit,
   qmpCapabilitiesLine, qmpCommandLine, renderDnsmasqConfig,
   renderFloatingNft, renderNftables, validateContainerResize,
   validateDhcpConfig, validateFirewallRule, validateVmResize,
@@ -88,6 +89,7 @@ type NovaContainer = {
   bridge?: string;
   networkId?: string;
   ipAddress?: string;
+  mac?: string; // derived at creation (bridge mode) => DHCP reservation
   status: 'Running' | 'Stopped' | 'Failed' | 'Creating';
   createdAt: string;
   updatedAt: string;
@@ -634,6 +636,13 @@ function saveNetwork(network: NovaNetwork) {
 
 function allocateForOwner(network: NovaNetwork, ownerType: IpAllocation['ownerType'], ownerId: string, label: string, requested?: string, mac?: string) {
   const cleanMac = mac ? normalizeMac(mac) : undefined;
+  if (cleanMac) {
+    const clash = (network.allocations || []).find(
+      (item) => item.mac === cleanMac && !(item.ownerId === ownerId && item.ownerType === ownerType));
+    if (clash) {
+      throw new Error(`MAC ${cleanMac} is already reserved for ${clash.ownerType} ${clash.label} (${clash.ip}) on this network`);
+    }
+  }
   const existing = (network.allocations || []).find((item) => item.ownerId === ownerId && item.ownerType === ownerType);
   if (existing && (!requested || existing.ip === requested)) {
     if (cleanMac && existing.mac !== cleanMac) {
@@ -1030,11 +1039,54 @@ function containerState(container: NovaContainer): NovaContainer {
   return { ...container, status: active ? 'Running' : (container.status === 'Failed' ? 'Failed' : 'Stopped') };
 }
 
+/** Write the networkd unit that pins the container MAC + DHCPv4 into its
+ *  rootfs and enable systemd-networkd there. Best-effort on the enable
+ *  symlink (unit path differs by distro layout); the .network file is
+ *  the contract. Returns false when the rootfs is not writable/present. */
+function writeContainerNetwork(container: NovaContainer): boolean {
+  if (!container.mac || !container.rootfs || !fs.existsSync(container.rootfs)) return false;
+  try {
+    const dir = path.join(container.rootfs, 'etc', 'systemd', 'network');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, '10-nova-bridge.network'),
+      renderContainerNetworkUnit({ mac: container.mac }), { mode: 0o644 });
+    const wants = path.join(container.rootfs, 'etc', 'systemd', 'system', 'multi-user.target.wants');
+    fs.mkdirSync(wants, { recursive: true });
+    const link = path.join(wants, 'systemd-networkd.service');
+    if (!fs.existsSync(link)) {
+      try { fs.symlinkSync('/lib/systemd/system/systemd-networkd.service', link); } catch { /* already there */ }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Bridge containers created before MAC derivation have no MAC and get
+ *  no DHCP lease. Backfill on start (stopped only): derive the stable
+ *  MAC, attach it to the existing IPAM allocation (re-renders dnsmasq),
+ *  and write the networkd unit. No-op for private containers. */
+function ensureContainerMac(container: NovaContainer) {
+  if (container.networkMode !== 'bridge' || !container.networkId) return;
+  if (!container.mac) {
+    container.mac = deriveMac(container.id);
+    container.updatedAt = new Date().toISOString();
+    saveJson(containerFile(container.id), container);
+  }
+  try {
+    const network = readNetwork(container.networkId);
+    allocateForOwner(network, 'container', container.id, container.name,
+      container.ipAddress, container.mac);
+  } catch { /* allocation conflict surfaces on next allocation change */ }
+  writeContainerNetwork(container);
+}
+
 function startContainer(container: NovaContainer) {
   if (!commandExists('systemd-nspawn')) throw new Error('systemd-nspawn is not installed on this Nova host');
   if (spawnSync('systemctl', ['is-active', '--quiet', container.unit], { stdio: 'ignore' }).status === 0) {
     return containerState(container);
   }
+  ensureContainerMac(container);
   const result = spawnSync('systemd-run', [
     '--unit', container.unit.replace(/\.service$/, ''),
     '--property', 'Delegate=yes',
@@ -1117,13 +1169,17 @@ app.post('/v1/containers', (req, res) => {
 
     let bridge: string | undefined;
     let ipAddress: string | undefined;
+    let mac: string | undefined;
     if (networkId) {
       const network = readNetwork(networkId);
       if (network.mode !== 'bridge' || network.bridge === 'user') {
         throw new Error('That network has no Linux bridge to attach a container to (QEMU user NAT mode)');
       }
       bridge = network.bridge;
-      ipAddress = allocateForOwner(network, 'container', id, name, requestedIp).ip;
+      // Stable derived MAC: the allocation carries it, so DHCP serves
+      // this container its reserved address like a VM.
+      mac = deriveMac(id);
+      ipAddress = allocateForOwner(network, 'container', id, name, requestedIp, mac).ip;
     }
     const container: NovaContainer = {
       id,
@@ -1138,11 +1194,13 @@ app.post('/v1/containers', (req, res) => {
       bridge,
       networkId: networkId || undefined,
       ipAddress,
+      mac,
       status: 'Stopped',
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
     saveJson(containerFile(id), container);
+    writeContainerNetwork(container);
     const shouldStart = req.body?.start !== false;
     res.status(201).json(shouldStart ? startContainer(container) : containerState(container));
   } catch (error) {
