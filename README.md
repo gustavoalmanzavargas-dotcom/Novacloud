@@ -75,7 +75,15 @@ PostgreSQL mailboxes the admin plane manages — opt-in by
 `NOVAMAIL_SMTP_PORT` / `NOVAMAIL_SUBMISSION_PORT` / `NOVAMAIL_IMAP_PORT` /
 `NOVAMAIL_POP3_PORT` / `NOVAMAIL_POP3S_PORT`, `NOVAMAIL_RELAY=1`, with
 STARTTLS/STLS and DKIM signing when the operator configures cert/key
-files; CalDAV/CardDAV not built. See [docs/NOVAMAIL.md](docs/NOVAMAIL.md).
+files; CalDAV/CardDAV not built. **Settings > Mail** (admin) configures
+outbound delivery without env edits: direct-MX or smart-host SMTP
+(host/port/STARTTLS/SSL, write-only encrypted password), SMTP/IMAP
+auto-discovery from a mailbox address (discovered / provider-preset /
+guessed, labelled), branded NovaCloud templates (password reset,
+verification, test) with preview, and a test send that verifies only
+when the smart host accepts it. GUI settings win over the
+`NOVA_AUTH_MAIL_FROM` / `NOVAMAIL_RELAY` env bootstrap. See
+[docs/NOVAMAIL.md](docs/NOVAMAIL.md).
 
 ## Infrastructure depth (VM / container / network)
 

@@ -17,6 +17,9 @@ import { novaAgentConfigured, novaAgentRequest, novaAgentUpload } from './server
 import { registerHybridRoutes } from './server/hybridRoutes';
 import { registerNovaGateRoutes } from './server/novagateRoutes';
 import { registerNovaMailRoutes } from './server/novamail';
+import {
+  buildRawMail, effectiveRelayEnabled, loadMailSettings, renderMailTemplate,
+} from './server/mailSettings';
 import { horizonRedirectTarget } from './server/horizonShim';
 import {
   RESET_TOKEN_TTL_MINUTES, VERIFY_TOKEN_TTL_HOURS, authMailState, authTokenHash,
@@ -475,14 +478,19 @@ async function consumeTotp(user: any, code: unknown): Promise<boolean> {
   return claimed.rows.length > 0;
 }
 
-app.get('/api/auth/config', (_req, res) => {
+app.get('/api/auth/config', async (_req, res) => {
   const external = externalOidcConfig(process.env);
+  const mailSettings = await loadMailSettings(pool, process.env).catch(() => null);
+  const emailDelivery = mailSettings
+    ? (!mailSettings.fromAddress ? 'not-configured'
+      : effectiveRelayEnabled(mailSettings, process.env) ? 'configured' : 'queued-relay-off')
+    : authMailState(process.env);
   res.json({
     passwordLogin: true,
     // Configured-only: no external button exists unless the operator set
     // the issuer + client credentials (Google is an issuer value).
     externalOidc: external ? { configured: true, label: external.label } : { configured: false },
-    emailDelivery: authMailState(process.env),
+    emailDelivery,
     totpAvailable: true,
     adminTotpRequired: requireAdminTotp(),
     sessionTimeoutMinutes: SESSION_TIMEOUT_MINUTES,
@@ -603,27 +611,29 @@ async function issueAuthToken(
 }
 
 async function deliverAuthLink(user: any, purpose: string, link: string): Promise<string> {
-  const state = authMailState(process.env);
-  if (state === 'not-configured') return state;
-  const from = String(process.env.NOVA_AUTH_MAIL_FROM).trim();
-  const subject = purpose === 'password_reset'
-    ? 'Reset your Nova Horizon password' : 'Verify your Nova Horizon email';
+  // Settings > Mail (GUI) wins; env is the bootstrap. NovaCloud is
+  // the infrastructure console sending this mail — branded NovaCloud,
+  // never Nova Horizon (the separate suite entrance).
+  const settings = await loadMailSettings(pool, process.env);
+  if (!settings.fromAddress) return 'not-configured';
   const expiry = purpose === 'password_reset'
     ? `This link expires in ${RESET_TOKEN_TTL_MINUTES} minutes and can be used once.`
     : `This link expires in ${VERIFY_TOKEN_TTL_HOURS} hours and can be used once.`;
-  const raw = [
-    `From: ${from}`, `To: ${user.email}`, `Subject: ${subject}`,
-    'Content-Type: text/plain; charset=utf-8', '',
-    `Hello ${user.display_name || ''},`, '',
-    purpose === 'password_reset'
-      ? 'Use this link to set a new password:' : 'Use this link to verify your email:',
-    link, '', expiry,
-    'If you did not ask for this, you can ignore this message.',
-  ].join('\r\n');
+  const template = purpose === 'password_reset'
+    ? settings.templates.password_reset : settings.templates.email_verify;
+  const rendered = renderMailTemplate(template, {
+    name: user.display_name || '', link, expiry,
+  }, settings.footer);
+  const raw = buildRawMail({
+    fromName: settings.fromName, fromAddress: settings.fromAddress,
+    to: user.email, subject: rendered.subject,
+    text: rendered.text, html: rendered.html,
+  });
   await pool.query(
     `INSERT INTO mail_outbound_queue (envelope_from, recipient, raw) VALUES ($1, $2, $3)`,
-    [from, user.email, Buffer.from(raw)]);
-  return state; // 'configured' (relay on) or 'queued-relay-off' — never "sent" early
+    [settings.fromAddress, user.email, Buffer.from(raw)]);
+  return effectiveRelayEnabled(settings, process.env)
+    ? 'configured' : 'queued-relay-off'; // never "sent" early
 }
 
 // Forgot password: the response is identical whether or not the account

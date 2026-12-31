@@ -78,6 +78,39 @@ queued counts. Admin: `GET /api/novamail/queue`,
 - **Implicit TLS**: SMTPS (465), IMAPS (993) and POP3S (995) listeners alongside
   STARTTLS, using the same operator PEM pair.
 
+## Settings > Mail (SMTP GUI)
+
+NovaCloud is the infrastructure console; Nova Horizon is the separate
+suite entrance. Console mail is branded NovaCloud. Admins configure
+outbound delivery in **Settings > Mail** (no restart; the relay worker
+re-reads settings every pass):
+
+- **Mode**: direct to recipient MX, or smart host (SMTP provider)
+  host/port with STARTTLS (required, fails closed if not advertised),
+  implicit SSL, or none (credentials refused over plaintext).
+  Username + write-only password, stored AES-GCM encrypted in the
+  `mail_settings` singleton row, never returned by the API.
+- **From name/address + footer**, relay on/off (or follow
+  `NOVAMAIL_RELAY`). GUI settings win over the
+  `NOVA_AUTH_MAIL_FROM` / `NOVAMAIL_RELAY` /
+  `NOVAMAIL_SMARTHOST_*` env bootstrap.
+- **Auto-discovery** from a mailbox address: DNS SRV
+  (`_submission`/`_submissions`/`_imaps`/`_imap`) labelled
+  *discovered*, known providers *provider-preset*, common
+  `smtp.`/`mail.`/`imap.` hostnames *guessed* — a guess is never
+  presented as fact; confirm it with the provider (e.g. BonoHost
+  host/port for contact@cyverax.com is not confirmed anywhere).
+- **Branded templates** for password reset, email verification and
+  test mail (`{{name}} {{link}} {{expiry}} {{appName}}`), editable
+  with sample preview; auth mail sends multipart text+HTML through
+  the outbound queue. Reset/verify templates must keep `{{link}}`.
+- **Test send**: smart-host tests are *verified* only when the
+  provider accepts the message; MX tests queue honestly as
+  configured_unverified until the relay delivers. States:
+  not_configured / configured_unverified / verified / failed.
+- API (admin): `GET|PUT /api/novamail/settings`,
+  `POST /api/novamail/settings/discover|preview|test`.
+
 ## Honest limits
 
 - **Plain text until configured**: STARTTLS and implicit TLS (465/993)
