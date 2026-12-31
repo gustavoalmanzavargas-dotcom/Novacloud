@@ -6,7 +6,8 @@ import {
   parseFloatingPool, parseQmpReply, qmpCommandLine,
   renderContainerNetworkUnit, renderDnsmasqConfig, renderFloatingNft,
   renderNftables,
-  validateContainerResize, validateDhcpConfig, validateFirewallRule,
+  pickLoadBalancerTarget, validateContainerResize, validateDhcpConfig,
+  validateFirewallRule, validateLoadBalancer,
   validateVmResize,
 } from '../server/infraCore.ts';
 
@@ -188,4 +189,39 @@ test('container mac: deterministic derivation + networkd unit', () => {
     leaseFile: '/tmp/x.leases',
   });
   assert.match(conf, new RegExp(`dhcp-host=${a},10\\.200\\.20\\.5,ct-web,3600s`));
+});
+
+test('load balancer: validation defaults and refusals', () => {
+  const config = validateLoadBalancer({
+    name: 'web-1', listenerPort: 8080,
+    targets: [{ ip: '10.200.20.10' }, { ip: '10.200.20.11', port: 80 }],
+  });
+  assert.equal(config.targets[0].port, 8080); // defaults to listener port
+  assert.equal(config.enabled, true);
+  assert.deepEqual(config.healthCheck, {
+    intervalSeconds: 10, timeoutSeconds: 3, unhealthyThreshold: 2, healthyThreshold: 1,
+  });
+  assert.throws(() => validateLoadBalancer({ name: 'bad name!', listenerPort: 80, targets: [{ ip: '10.0.0.2' }] }), /name/);
+  assert.throws(() => validateLoadBalancer({ name: 'web', listenerPort: 0, targets: [{ ip: '10.0.0.2' }] }), /listener port/);
+  assert.throws(() => validateLoadBalancer({ name: 'web', listenerPort: 80, targets: [] }), /1-32 targets/);
+  assert.throws(() => validateLoadBalancer({
+    name: 'web', listenerPort: 80,
+    targets: [{ ip: '10.0.0.2', port: 80 }, { ip: '10.0.0.2', port: 80 }],
+  }), /Duplicate/);
+  assert.throws(() => validateLoadBalancer({
+    name: 'web', listenerPort: 80, targets: [{ ip: 'not-an-ip' }],
+  }), /Invalid IPv4/);
+  assert.throws(() => validateLoadBalancer({
+    name: 'web', listenerPort: 80, targets: [{ ip: '10.0.0.2' }],
+    healthCheck: { intervalSeconds: 5, timeoutSeconds: 5 },
+  }), /below the interval/);
+});
+
+test('load balancer: round-robin pick skips unhealthy, null when all down', () => {
+  assert.deepEqual(pickLoadBalancerTarget(['healthy', 'healthy'], 0), { index: 0, nextCursor: 1 });
+  assert.deepEqual(pickLoadBalancerTarget(['healthy', 'healthy'], 1), { index: 1, nextCursor: 0 });
+  assert.deepEqual(pickLoadBalancerTarget(['unhealthy', 'healthy'], 0), { index: 1, nextCursor: 0 });
+  assert.deepEqual(pickLoadBalancerTarget(['unknown', 'unhealthy'], 0), { index: 0, nextCursor: 1 });
+  assert.equal(pickLoadBalancerTarget(['unhealthy', 'unhealthy'], 0), null);
+  assert.equal(pickLoadBalancerTarget([], 0), null);
 });

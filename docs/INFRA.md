@@ -64,6 +64,39 @@ this console.
   by the upstream — Nova reports `applied: false` honestly instead of
   pretending public routing exists.
 
+## Load balancers (internal TCP)
+
+- `POST /api/networking/load-balancers` with `{networkId, name,
+  listenerPort, targets: [{ip, port?}], healthCheck?, enabled?}`
+  creates an internal TCP load balancer: the Nova Agent listens on the
+  tenant network's gateway address (the bridge address guests already
+  route to) and proxies each connection round-robin to a target that
+  is not known-unhealthy. Targets must be IPAM allocations on that
+  network (allocate first, same rule as floating-IP fixed addresses);
+  target port defaults to the listener port. One enabled listener per
+  network+port.
+- Health checks are real TCP connects from the agent
+  (`healthCheck: {intervalSeconds, timeoutSeconds,
+  unhealthyThreshold, healthyThreshold}`, defaults 10/3/2/1). A target
+  crossing the unhealthy threshold is skipped; a connect failure on a
+  live connection retries the next target before any client bytes
+  move and counts toward health. `GET /api/networking/load-balancers`
+  reports live `running`, per-target health/connections/last error,
+  and totals — runtime state only, never persisted as fact.
+- `PUT /api/networking/load-balancers/:id` updates name/port/targets/
+  health check/enabled and restarts the proxy; `DELETE …/:id` stops
+  and removes it. Releasing a target allocation removes that target
+  from every load balancer using it (zero targets left ⇒ not
+  listening, said plainly). Enabled load balancers restore on agent
+  restart. A network with load balancers cannot be deleted.
+- Honest limits: internal only — no public VIP yet (a floating IP
+  cannot point at the gateway, which is not an allocation; external
+  exposure stays floating-IP-to-one-fixed-address). No bridge
+  (QEMU user NAT), a disabled record, or a gateway address the agent
+  cannot bind ⇒ stored with `applied: false` and the reason, never a
+  silent success. TCP only; no TLS termination, no L7 routing, no
+  sticky sessions. Real-guest proof still needs Gustavo's host test.
+
 ## VMs: resize, volumes, graceful power
 
 - `PATCH /api/compute/vms/:id` resizes a **stopped** VM
@@ -114,13 +147,15 @@ no console access.
 ## Honest limits
 
 - Single compute host model: no live migration, no multi-host
-  scheduling, no hot-plug, no live resize, no load balancer yet.
+  scheduling, no hot-plug, no live resize. Load balancers are
+  internal TCP only (gateway listener, no public VIP/L7/TLS yet).
   DHCP/floating IPs are single-host (dnsmasq + nftables on the agent
   host); floating pools need upstream routing to that host.
 - Firewall enforcement needs a real bridge + nftables on the host and
   root-equivalent agent privileges; user-NAT networks store rules only.
 - Real-host proof (KVM guest powerdown, nft enforcement, dnsmasq lease
-  to a real guest, floating-IP reachability, nspawn bridge)
+  to a real guest, floating-IP reachability, load-balancer reachability
+  from a real guest, nspawn bridge)
   still needs Gustavo's container/host test; the pure logic
   (`server/infraCore.ts`) is unit-tested, the host primitives are not
   claimed proven from CI alone.

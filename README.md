@@ -96,10 +96,16 @@ honest `applied: false` reason otherwise. Stopped VMs resize
 resource changes apply through the agent before the record updates.
 VM shutdown is a QMP guest powerdown with the outcome reported, reboot
 a QMP reset when running. Containers can attach to a tenant bridge and
-resize CPU/memory (live via systemd when running). Nova Horizon reads
-real infrastructure counts from the token-authenticated
-`GET /api/horizon/infra-summary`. No DHCP server, hot-plug, live
-resize/migration or floating IPs yet. See [docs/INFRA.md](docs/INFRA.md).
+resize CPU/memory (live via systemd when running). DHCP serves the IPAM
+reservations via dnsmasq (static-only, stable container MACs), floating
+IPs DNAT/SNAT via nftables from an operator-declared pool, and internal
+TCP load balancers listen on the tenant gateway and proxy round-robin
+to allocated targets with real TCP health checks — each stored with an
+honest `applied: false` reason when the host primitive is unavailable.
+Nova Horizon reads real infrastructure counts from the
+token-authenticated `GET /api/horizon/infra-summary`. No hot-plug, live
+resize/migration, or public load-balancer VIP yet. See
+[docs/INFRA.md](docs/INFRA.md).
 
 ## Nova Sites WOPI host
 
