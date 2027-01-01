@@ -366,3 +366,47 @@ test('load balancer: blackholed target connect times out and fails over', async 
     alive.server.close();
   }
 });
+
+test('load balancer: idle timeout terminates silent connection, activity resets it', async () => {
+  const held = net.createServer((socket) => {
+    socket.on('data', (d) => socket.write(d)); // echo, stay open
+  });
+  await new Promise((r) => held.listen(0, '127.0.0.1', r));
+  const probe = await backend('probe');
+  const listenerPort = probe.port;
+  await new Promise((r) => probe.server.close(r));
+  assert.throws(() => validateLoadBalancer({
+    name: 'web', listenerPort, idleTimeoutSeconds: 86401,
+    targets: [{ ip: '127.0.0.1', port: held.address().port }],
+  }), /idleTimeoutSeconds/);
+  const config = validateLoadBalancer({
+    name: 'web', listenerPort, idleTimeoutSeconds: 1,
+    targets: [{ ip: '127.0.0.1', port: held.address().port }],
+    healthCheck: { intervalSeconds: 60, timeoutSeconds: 2, unhealthyThreshold: 1, healthyThreshold: 1 },
+  });
+  assert.equal(config.idleTimeoutSeconds, 1);
+  const lb = await startLoadBalancer(config, '127.0.0.1');
+  const client = net.connect({ host: '127.0.0.1', port: listenerPort });
+  client.on('error', () => {});
+  try {
+    await new Promise((r) => client.once('connect', r));
+    // Activity at 600ms resets the 1s idle clock: still open at 1.4s.
+    await new Promise((r) => setTimeout(r, 600));
+    client.write('ping');
+    await new Promise((r) => client.once('data', r));
+    await new Promise((r) => setTimeout(r, 800));
+    assert.equal(client.destroyed, false, 'activity must reset the idle clock');
+    assert.equal(lb.idleTimeouts, 0);
+    // Silence now: terminated within the next idle window.
+    await Promise.race([
+      new Promise((r) => client.once('close', r)),
+      new Promise((r) => setTimeout(r, 3000)),
+    ]);
+    assert.equal(client.destroyed, true, 'silent connection must be terminated');
+    assert.equal(lb.idleTimeouts, 1);
+  } finally {
+    client.destroy();
+    await lb.close();
+    held.close();
+  }
+});

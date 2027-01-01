@@ -542,6 +542,10 @@ export interface LoadBalancerConfig {
   healthCheck: LoadBalancerHealthCheck;
   enabled: boolean;
   algorithm: LoadBalancerAlgorithm;
+  /** 0 = disabled (default, incl. old records); else a proxied
+   *  connection with no bytes in either direction for this many
+   *  seconds is terminated by the proxy. */
+  idleTimeoutSeconds: number;
 }
 
 export function validateLoadBalancer(input: any): LoadBalancerConfig {
@@ -613,11 +617,19 @@ export function validateLoadBalancer(input: any): LoadBalancerConfig {
     && rawAlgorithm !== 'source_ip_hash' && rawAlgorithm !== 'weighted_round_robin') {
     throw new Error('Load balancer algorithm must be round_robin, least_connections, source_ip_hash or weighted_round_robin');
   }
+  const idleTimeoutSeconds = input?.idleTimeoutSeconds === undefined
+    || input?.idleTimeoutSeconds === null || input?.idleTimeoutSeconds === ''
+    ? 0 : Number(input.idleTimeoutSeconds);
+  if (!Number.isInteger(idleTimeoutSeconds)
+    || idleTimeoutSeconds < 0 || idleTimeoutSeconds > 86400) {
+    throw new Error('Load balancer idleTimeoutSeconds must be an integer between 0 (disabled) and 86400');
+  }
   return {
     name,
     listenerPort,
     targets,
     healthCheck,
+    idleTimeoutSeconds,
     enabled: input?.enabled === undefined ? true : Boolean(input.enabled),
     algorithm: rawAlgorithm === 'least_connections' || rawAlgorithm === 'source_ip_hash'
       || rawAlgorithm === 'weighted_round_robin'

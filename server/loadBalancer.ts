@@ -11,6 +11,9 @@
 // any client bytes move, and runs TCP health checks on the
 // configured interval/thresholds. close() terminates live proxied
 // connections so reconfiguring/removing a balancer never hangs.
+// Optional idleTimeoutSeconds terminates a proxied connection
+// after that many seconds with no bytes in either direction
+// (0/absent = disabled, the old behaviour).
 // Pure Node net; no fake success — start() rejects when the listen
 // address cannot be bound, and the agent reports applied:false.
 // Proprietary, not open source.
@@ -54,6 +57,9 @@ export interface RunningLoadBalancer {
   refusedNoHealthyTarget: number;
   /** Refused because every non-unhealthy target was draining/at cap. */
   refusedNoEligibleTarget: number;
+  /** Proxied connections terminated by the idle timeout. */
+  idleTimeouts: number;
+  idleTimeoutSeconds: number;
   startedAt: string;
   /** Run one health-check pass now (also runs on the interval). */
   checkHealthNow: () => Promise<void>;
@@ -112,6 +118,10 @@ export function startLoadBalancer(
   let totalConnections = 0;
   let refusedNoHealthyTarget = 0;
   let refusedNoEligibleTarget = 0;
+  let idleTimeouts = 0;
+  const idleTimeoutSeconds = Number.isInteger(config.idleTimeoutSeconds)
+    && config.idleTimeoutSeconds > 0 && config.idleTimeoutSeconds <= 86400
+    ? config.idleTimeoutSeconds : 0;
   let healthTimer: NodeJS.Timeout | null = null;
   let closed = false;
   const liveClients = new Set<net.Socket>();
@@ -216,6 +226,24 @@ export function startLoadBalancer(
         client.pipe(upstream);
         upstream.pipe(client);
         client.resume();
+        if (idleTimeoutSeconds > 0) {
+          let idleTimer: NodeJS.Timeout | null = null;
+          const armIdle = () => {
+            if (idleTimer) clearTimeout(idleTimer);
+            idleTimer = setTimeout(() => {
+              idleTimeouts += 1;
+              client.destroy();
+              upstream.destroy();
+            }, idleTimeoutSeconds * 1000);
+            idleTimer.unref();
+          };
+          armIdle();
+          client.on('data', armIdle);
+          upstream.on('data', armIdle);
+          const clearIdle = () => { if (idleTimer) clearTimeout(idleTimer); };
+          client.once('close', clearIdle);
+          upstream.once('close', clearIdle);
+        }
       });
       upstream.once('close', releaseActive);
       upstream.once('error', () => {
@@ -260,6 +288,8 @@ export function startLoadBalancer(
         get totalConnections() { return totalConnections; },
         get refusedNoHealthyTarget() { return refusedNoHealthyTarget; },
         get refusedNoEligibleTarget() { return refusedNoEligibleTarget; },
+        get idleTimeouts() { return idleTimeouts; },
+        idleTimeoutSeconds,
         startedAt: new Date().toISOString(),
         checkHealthNow,
         close: () => new Promise<void>((done) => {

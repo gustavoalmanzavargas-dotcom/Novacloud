@@ -859,6 +859,7 @@ function loadBalancerView(item: NovaLoadBalancer) {
     totalConnections: running?.totalConnections ?? 0,
     refusedNoHealthyTarget: running?.refusedNoHealthyTarget ?? 0,
     refusedNoEligibleTarget: running?.refusedNoEligibleTarget ?? 0,
+    idleTimeouts: running?.idleTimeouts ?? 0,
     targetStates: item.targets.map((target) => {
       const state = running?.targets.find(
         (entry) => entry.ip === target.ip && entry.port === target.port);
