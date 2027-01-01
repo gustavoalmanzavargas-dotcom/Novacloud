@@ -217,3 +217,84 @@ test('load balancer: weighted round-robin live 3:1 distribution', async () => {
     b.server.close();
   }
 });
+
+test('load balancer: draining target skipped, maxConnections cap held, refusals honest', async () => {
+  let releaseA;
+  const held = new Promise((resolve) => { releaseA = resolve; });
+  let aHeld = false;
+  const aServer = net.createServer((socket) => {
+    socket.on('data', async () => {
+      if (!aHeld) { aHeld = true; await held; }
+      socket.end('a');
+    });
+  });
+  await new Promise((resolve) => aServer.listen(0, '127.0.0.1', resolve));
+  const b = await backend('b');
+  const c = await backend('c');
+  const probe = await backend('probe');
+  const listenerPort = probe.port;
+  await new Promise((resolve) => probe.server.close(resolve));
+
+  const config = validateLoadBalancer({
+    name: 'web', listenerPort,
+    targets: [
+      { ip: '127.0.0.1', port: aServer.address().port, maxConnections: 1 },
+      { ip: '127.0.0.1', port: b.port },
+      { ip: '127.0.0.1', port: c.port, draining: true },
+    ],
+    healthCheck: { intervalSeconds: 60, timeoutSeconds: 2, unhealthyThreshold: 1, healthyThreshold: 1 },
+  });
+  const lb = await startLoadBalancer(config, '127.0.0.1');
+  try {
+    assert.deepEqual(lb.targets.map((t) => [t.maxConnections, t.draining]),
+      [[1, false], [0, false], [0, true]]);
+    await lb.checkHealthNow();
+    const first = request(listenerPort); // a, held (cap 1 reached)
+    for (let i = 0; i < 100 && lb.targets[0].activeConnections !== 1; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(lb.targets[0].activeConnections, 1);
+    assert.equal(lb.targets[0].pendingConnections, 0);
+    // a at cap, c draining: both next requests go to b.
+    assert.equal(await request(listenerPort), 'b');
+    assert.equal(await request(listenerPort), 'b');
+    assert.equal(lb.targets[2].connections, 0, 'draining target got no new connections');
+    releaseA();
+    assert.equal(await first, 'a');
+  } finally {
+    releaseA();
+    await lb.close();
+    aServer.close(); b.server.close(); c.server.close();
+  }
+
+  // Every target draining: connection refused, counted as
+  // no-eligible (not no-healthy — the target is healthy).
+  const probe2 = await backend('probe2');
+  const listener2 = probe2.port;
+  await new Promise((resolve) => probe2.server.close(resolve));
+  const only = await backend('only');
+  const config2 = validateLoadBalancer({
+    name: 'web2', listenerPort: listener2,
+    targets: [{ ip: '127.0.0.1', port: only.port, draining: true }],
+    healthCheck: { intervalSeconds: 60, timeoutSeconds: 2, unhealthyThreshold: 1, healthyThreshold: 1 },
+  });
+  const lb2 = await startLoadBalancer(config2, '127.0.0.1');
+  try {
+    await lb2.checkHealthNow();
+    assert.equal(lb2.targets[0].health, 'healthy');
+    await new Promise((resolve) => {
+      const socket = net.connect({ host: '127.0.0.1', port: listener2 },
+        () => socket.write('ping'));
+      socket.on('data', () => resolve());
+      socket.on('error', () => resolve());
+      socket.on('close', () => resolve());
+      socket.setTimeout(3000, () => { socket.destroy(); resolve(); });
+    });
+    assert.equal(lb2.refusedNoEligibleTarget, 1);
+    assert.equal(lb2.refusedNoHealthyTarget, 0);
+    assert.equal(lb2.targets[0].connections, 0);
+  } finally {
+    await lb2.close();
+    only.server.close();
+  }
+});

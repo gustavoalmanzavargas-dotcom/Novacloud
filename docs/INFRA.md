@@ -67,7 +67,8 @@ this console.
 ## Load balancers (internal TCP)
 
 - `POST /api/networking/load-balancers` with `{networkId, name,
-  listenerPort, targets: [{ip, port?, weight?}], healthCheck?, enabled?,
+  listenerPort, targets: [{ip, port?, weight?, maxConnections?,
+  draining?}], healthCheck?, enabled?,
   algorithm?}` creates an internal TCP load balancer: the Nova Agent
   listens on the tenant network's gateway address (the bridge address
   guests already route to) and proxies each connection to a target
@@ -84,8 +85,16 @@ this console.
   is its exact share of connections over a cycle, spread smoothly
   (3:1 ⇒ a a b a, not a a a b); an unhealthy target's share is
   skipped, not banked, so it does not burst on recovery.
-  Records stored before algorithms/weights existed stay
-  round-robin with weight 1; any
+  A target may also carry `maxConnections` (integer 0-10000,
+  0/absent = unlimited; active + pending connects count, the slot
+  is reserved at pick time so a burst cannot overshoot) and
+  `draining: true` (no new connections, existing ones finish —
+  set it via `PUT` before removing a target). When every
+  non-unhealthy target is draining or at cap the connection is
+  refused and counted in `refusedNoEligibleTarget`, separate from
+  `refusedNoHealthyTarget`; per-target `pendingConnections` is
+  reported live. Records stored before algorithms/weights existed stay
+  round-robin with weight 1, unlimited and not draining; any
   other algorithm value is refused. Targets must be IPAM allocations on that
   network (allocate first, same rule as floating-IP fixed addresses);
   target port defaults to the listener port. One enabled listener per

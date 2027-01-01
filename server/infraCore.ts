@@ -519,7 +519,14 @@ export function renderFloatingNft(mappings: FloatingMapping[]): string {
 // a floating IP cannot point at the gateway (it is not an allocation),
 // so external exposure stays floating-IP-to-one-fixed-address for now.
 
-export interface LoadBalancerTarget { ip: string; port: number; weight: number }
+export interface LoadBalancerTarget {
+  ip: string; port: number; weight: number;
+  /** 0 = unlimited (default, incl. old records); else hard cap on
+   *  active+pending proxied connections to this target. */
+  maxConnections: number;
+  /** Draining targets get no new connections; existing ones finish. */
+  draining: boolean;
+}
 export interface LoadBalancerHealthCheck {
   intervalSeconds: number;
   timeoutSeconds: number;
@@ -564,10 +571,19 @@ export function validateLoadBalancer(input: any): LoadBalancerConfig {
     if (!Number.isInteger(weight) || weight < 1 || weight > 100) {
       throw new Error(`Load balancer target weight for ${ip} must be an integer between 1 and 100`);
     }
+    const maxConnections = raw?.maxConnections === undefined || raw?.maxConnections === null
+      || raw?.maxConnections === '' ? 0 : Number(raw.maxConnections);
+    if (!Number.isInteger(maxConnections) || maxConnections < 0 || maxConnections > 10000) {
+      throw new Error(`Load balancer target maxConnections for ${ip} must be an integer between 0 (unlimited) and 10000`);
+    }
+    if (raw?.draining !== undefined && typeof raw.draining !== 'boolean') {
+      throw new Error(`Load balancer target draining for ${ip} must be true or false`);
+    }
+    const draining = raw?.draining === true;
     const key = `${ip}:${port}`;
     if (seen.has(key)) throw new Error(`Duplicate load balancer target ${key}`);
     seen.add(key);
-    return { ip, port, weight };
+    return { ip, port, weight, maxConnections, draining };
   });
   const hc = input?.healthCheck || {};
   const healthCheck: LoadBalancerHealthCheck = {
