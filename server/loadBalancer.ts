@@ -1,7 +1,8 @@
 // NovaCloud internal TCP load balancer runtime — the real proxy behind
 // the load-balancer records the Nova Agent stores. Listens on one
 // address (the tenant bridge gateway), proxies each TCP connection
-// round-robin (default) or least-connections to a target that is not
+// round-robin (default), least-connections, or source-IP hash
+// (sticky per client address) to a target that is not
 // known-unhealthy, retries the
 // next target when a connect fails before any client bytes move, and
 // runs TCP health checks on the configured interval/thresholds.
@@ -13,6 +14,7 @@ import net from 'net';
 import {
   pickLeastConnectionsTarget,
   pickLoadBalancerTarget,
+  pickSourceIpHashTarget,
   type LoadBalancerAlgorithm,
   type LoadBalancerConfig,
   type LoadBalancerTargetHealth,
@@ -124,7 +126,9 @@ export function startLoadBalancer(
       const pick = config.algorithm === 'least_connections'
         ? pickLeastConnectionsTarget(
           health, targets.map((target) => target.activeConnections), cursor)
-        : pickLoadBalancerTarget(health, cursor);
+        : config.algorithm === 'source_ip_hash'
+          ? pickSourceIpHashTarget(health, client.remoteAddress || '')
+          : pickLoadBalancerTarget(health, cursor);
       if (!pick) {
         refusedNoHealthyTarget += 1;
         client.destroy();
@@ -186,7 +190,8 @@ export function startLoadBalancer(
         listenAddress,
         listenerPort: config.listenerPort,
         algorithm: config.algorithm === 'least_connections'
-          ? 'least_connections' : 'round_robin',
+          || config.algorithm === 'source_ip_hash'
+          ? config.algorithm : 'round_robin',
         targets,
         get totalConnections() { return totalConnections; },
         get refusedNoHealthyTarget() { return refusedNoHealthyTarget; },

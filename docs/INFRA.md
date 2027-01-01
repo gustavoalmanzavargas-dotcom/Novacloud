@@ -74,7 +74,11 @@ this console.
   that is not known-unhealthy — round-robin by default, or
   `algorithm: "least_connections"` for the target with the fewest
   live proxied connections (ties spread from the round-robin cursor;
-  per-target `activeConnections` is reported live, runtime only).
+  per-target `activeConnections` is reported live, runtime only), or
+  `algorithm: "source_ip_hash"` for sticky sessions: the client
+  address hashes to the same target every connection while the
+  target set/health are stable, scanning forward past unhealthy
+  targets; no session table is kept.
   Records stored before algorithms existed stay round-robin; any
   other algorithm value is refused. Targets must be IPAM allocations on that
   network (allocate first, same rule as floating-IP fixed addresses);

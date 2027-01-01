@@ -911,7 +911,7 @@ async function applyLoadBalancer(item: NovaLoadBalancer) {
     runningLoadBalancers.set(item.id, running);
     return done(true,
       `Listening on ${network.gateway}:${item.listenerPort} (internal), `
-      + `${item.algorithm === 'least_connections' ? 'least-connections' : 'round-robin'} `
+      + `${item.algorithm === 'least_connections' ? 'least-connections' : item.algorithm === 'source_ip_hash' ? 'source-IP hash' : 'round-robin'} `
       + `to ${item.targets.length} target(s) with TCP health checks.`);
   } catch (error) {
     return done(false,

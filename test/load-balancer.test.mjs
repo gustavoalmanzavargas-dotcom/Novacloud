@@ -155,3 +155,35 @@ test('load balancer: least-connections avoids the busy target, active counts liv
     b.server.close();
   }
 });
+
+test('load balancer: source-ip hash pins one client to one target', async () => {
+  const a = await backend('a');
+  const b = await backend('b');
+  const probe = await backend('probe');
+  const listenerPort = probe.port;
+  await new Promise((resolve) => probe.server.close(resolve));
+  const config = validateLoadBalancer({
+    name: 'web', listenerPort, algorithm: 'source_ip_hash',
+    targets: [
+      { ip: '127.0.0.1', port: a.port },
+      { ip: '127.0.0.1', port: b.port },
+    ],
+    healthCheck: { intervalSeconds: 60, timeoutSeconds: 2, unhealthyThreshold: 1, healthyThreshold: 1 },
+  });
+  const lb = await startLoadBalancer(config, '127.0.0.1');
+  try {
+    assert.equal(lb.algorithm, 'source_ip_hash');
+    await lb.checkHealthNow();
+    // Every request in this test comes from 127.0.0.1, so all four
+    // land on the same backend — round-robin would alternate a/b.
+    const answers = [];
+    for (let i = 0; i < 4; i += 1) answers.push(await request(listenerPort));
+    assert.ok(answers.every((x) => x === answers[0]), answers.join(','));
+    const counts = lb.targets.map((x) => x.connections).sort();
+    assert.deepEqual(counts, [0, 4]);
+  } finally {
+    await lb.close();
+    a.server.close();
+    b.server.close();
+  }
+});
