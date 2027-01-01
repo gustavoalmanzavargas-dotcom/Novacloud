@@ -6,7 +6,7 @@ import {
   parseFloatingPool, parseQmpReply, qmpCommandLine,
   renderContainerNetworkUnit, renderDnsmasqConfig, renderFloatingNft,
   renderNftables,
-  pickLeastConnectionsTarget, pickLoadBalancerTarget,
+  pickLeastConnectionsTarget, pickLoadBalancerTarget, pickSourceIpHashTarget,
   validateContainerResize, validateDhcpConfig,
   validateFirewallRule, validateLoadBalancer,
   validateVmResize,
@@ -237,7 +237,7 @@ test('load balancer: least-connections pick, validation, unhealthy skipped', () 
   assert.throws(() => validateLoadBalancer({
     name: 'web', listenerPort: 80, algorithm: 'sticky',
     targets: [{ ip: '10.0.0.2' }],
-  }), /algorithm must be round_robin or least_connections/);
+  }), /algorithm must be round_robin, least_connections or source_ip_hash/);
   // Fewest active wins regardless of cursor.
   assert.deepEqual(
     pickLeastConnectionsTarget(['healthy', 'healthy'], [3, 1], 0),
@@ -258,4 +258,33 @@ test('load balancer: least-connections pick, validation, unhealthy skipped', () 
     { index: 1, nextCursor: 0 });
   assert.equal(pickLeastConnectionsTarget(['unhealthy'], [0], 0), null);
   assert.equal(pickLeastConnectionsTarget([], [], 0), null);
+});
+
+test('load balancer: source-ip hash is sticky, skips unhealthy, validates', () => {
+  const config = validateLoadBalancer({
+    name: 'web', listenerPort: 80, algorithm: 'source_ip_hash',
+    targets: [{ ip: '10.0.0.2' }, { ip: '10.0.0.3' }, { ip: '10.0.0.4' }],
+  });
+  assert.equal(config.algorithm, 'source_ip_hash');
+  const health = ['healthy', 'healthy', 'healthy'];
+  // Same client, same target, every time.
+  const first = pickSourceIpHashTarget(health, '10.200.20.50');
+  for (let i = 0; i < 20; i += 1) {
+    assert.deepEqual(pickSourceIpHashTarget(health, '10.200.20.50'), first);
+  }
+  // IPv4-mapped IPv6 form of the same client lands on the same target.
+  assert.deepEqual(pickSourceIpHashTarget(health, '::ffff:10.200.20.50'), first);
+  // Different clients spread over more than one target.
+  const seen = new Set();
+  for (let i = 2; i < 60; i += 1) {
+    seen.add(pickSourceIpHashTarget(health, `10.200.20.${i}`).index);
+  }
+  assert.ok(seen.size >= 2, `spread: ${[...seen]}`);
+  // Pinned target unhealthy: moves to the next healthy, deterministically.
+  const down = health.map((h, i) => (i === first.index ? 'unhealthy' : h));
+  const moved = pickSourceIpHashTarget(down, '10.200.20.50');
+  assert.notEqual(moved.index, first.index);
+  assert.deepEqual(pickSourceIpHashTarget(down, '10.200.20.50'), moved);
+  assert.equal(pickSourceIpHashTarget(['unhealthy'], '10.0.0.9'), null);
+  assert.equal(pickSourceIpHashTarget([], '10.0.0.9'), null);
 });

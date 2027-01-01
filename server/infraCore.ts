@@ -512,7 +512,7 @@ export function renderFloatingNft(mappings: FloatingMapping[]): string {
 // An internal load balancer listens on the tenant network's gateway
 // address (the bridge address guests already route to) and proxies TCP
 // to IPAM-allocated targets on that network, round-robin by default or
-// least-connections when configured. The agent owns
+// least-connections / source-IP hash when configured. The agent owns
 // the real proxy + TCP health checks (server/loadBalancer.ts); this core
 // only validates the shape and picks targets. No public VIP is claimed:
 // a floating IP cannot point at the gateway (it is not an allocation),
@@ -525,7 +525,7 @@ export interface LoadBalancerHealthCheck {
   unhealthyThreshold: number;
   healthyThreshold: number;
 }
-export type LoadBalancerAlgorithm = 'round_robin' | 'least_connections';
+export type LoadBalancerAlgorithm = 'round_robin' | 'least_connections' | 'source_ip_hash';
 
 export interface LoadBalancerConfig {
   name: string;
@@ -587,8 +587,9 @@ export function validateLoadBalancer(input: any): LoadBalancerConfig {
   }
   const rawAlgorithm = input?.algorithm;
   if (rawAlgorithm !== undefined && rawAlgorithm !== null && rawAlgorithm !== ''
-    && rawAlgorithm !== 'round_robin' && rawAlgorithm !== 'least_connections') {
-    throw new Error('Load balancer algorithm must be round_robin or least_connections');
+    && rawAlgorithm !== 'round_robin' && rawAlgorithm !== 'least_connections'
+    && rawAlgorithm !== 'source_ip_hash') {
+    throw new Error('Load balancer algorithm must be round_robin, least_connections or source_ip_hash');
   }
   return {
     name,
@@ -596,8 +597,8 @@ export function validateLoadBalancer(input: any): LoadBalancerConfig {
     targets,
     healthCheck,
     enabled: input?.enabled === undefined ? true : Boolean(input.enabled),
-    algorithm: rawAlgorithm === 'least_connections'
-      ? 'least_connections' : 'round_robin',
+    algorithm: rawAlgorithm === 'least_connections' || rawAlgorithm === 'source_ip_hash'
+      ? rawAlgorithm : 'round_robin',
   };
 }
 
@@ -657,4 +658,39 @@ export function pickLeastConnectionsTarget(
   }
   if (best === null) return null;
   return { index: best, nextCursor: (best + 1) % health.length };
+}
+
+/**
+ * Source-IP hash pick (sticky sessions): the same client address
+ * hashes (FNV-1a over the address string, IPv4-mapped IPv6 prefix
+ * stripped so one client cannot land on two targets by address
+ * family) to the same starting target every connection, then scans
+ * forward past known-unhealthy targets exactly like round-robin.
+ * While the target set and health are stable a client stays pinned;
+ * when its target is unhealthy it moves to the next healthy one and
+ * stays there until health changes again — no session table is kept,
+ * so nothing is invented or leaked between restarts. An empty client
+ * address hashes as the empty string (still deterministic). Null
+ * when every target is unhealthy or there are no targets.
+ */
+export function pickSourceIpHashTarget(
+  health: LoadBalancerTargetHealth[],
+  clientIp: string,
+): { index: number; nextCursor: number } | null {
+  if (!health.length) return null;
+  const normalized = String(clientIp || '').trim().toLowerCase()
+    .replace(/^::ffff:/, '');
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < normalized.length; i += 1) {
+    hash ^= normalized.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  const start = hash % health.length;
+  for (let offset = 0; offset < health.length; offset += 1) {
+    const index = (start + offset) % health.length;
+    if (health[index] !== 'unhealthy') {
+      return { index, nextCursor: (index + 1) % health.length };
+    }
+  }
+  return null;
 }
