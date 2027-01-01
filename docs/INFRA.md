@@ -69,7 +69,7 @@ this console.
 - `POST /api/networking/load-balancers` with `{networkId, name,
   listenerPort, targets: [{ip, port?, weight?, maxConnections?,
   draining?}], healthCheck?, enabled?,
-  algorithm?}` creates an internal TCP load balancer: the Nova Agent
+  algorithm?, idleTimeoutSeconds?}` creates an internal TCP load balancer: the Nova Agent
   listens on the tenant network's gateway address (the bridge address
   guests already route to) and proxies each connection to a target
   that is not known-unhealthy — round-robin by default, or
@@ -109,7 +109,11 @@ this console.
   silently drops SYNs fails over instead of stalling the client
   until the OS TCP timeout. Stopping/removing/restarting a balancer
   terminates its live proxied connections, so `close()` never hangs
-  on an idle connection and the listener port is actually freed. `GET /api/networking/load-balancers`
+  on an idle connection and the listener port is actually freed.
+  `idleTimeoutSeconds` (integer 0-86400, 0/absent = disabled, the
+  old behaviour) terminates a proxied connection after that many
+  seconds with no bytes in either direction — bytes either way
+  reset the clock — counted live in `idleTimeouts`. `GET /api/networking/load-balancers`
   reports live `running`, per-target health/connections/last error,
   and totals — runtime state only, never persisted as fact.
 - `PUT /api/networking/load-balancers/:id` updates name/port/targets/
