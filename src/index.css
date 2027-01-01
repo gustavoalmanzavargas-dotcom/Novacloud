@@ -32,3 +32,35 @@
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(148, 163, 184, 0.4);
 }
+
+/* Mobile dashboard (Gustavo approved mobile-all): <=768px gets a
+   bottom nav + slide-in drawer, stacked content and no horizontal
+   page overflow. Desktop (>768px) is untouched. */
+.mobile-bottom-nav, .mobile-only, .mobile-drawer-overlay { display: none; }
+@media (max-width: 768px) {
+  html, body { overflow-x: hidden; max-width: 100vw; }
+  .mobile-only { display: inline-flex; }
+  .mobile-bottom-nav {
+    display: flex; position: fixed; left: 0; right: 0; bottom: 0; z-index: 40;
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  .mobile-main { padding: 1rem 1rem calc(5.5rem + env(safe-area-inset-bottom)); min-width: 0; }
+  /* Sidebar becomes an off-canvas drawer on phones. */
+  #cyverax-left-sidebar {
+    position: fixed; top: 0; bottom: 0; left: 0; z-index: 50;
+    width: min(85vw, 16rem) !important;
+    transform: translateX(-100%); transition: transform 0.25s ease;
+    box-shadow: 0 0 40px rgba(0,0,0,0.5);
+  }
+  #cyverax-left-sidebar.mobile-drawer-open { transform: translateX(0); }
+  .mobile-drawer-overlay {
+    display: block;
+    position: fixed; inset: 0; z-index: 45; background: rgba(0,0,0,0.55);
+  }
+  main p, main span, main td, main li, main h1, main h2, main h3 { overflow-wrap: anywhere; }
+  main input, main select, main textarea { max-width: 100%; font-size: 16px; }
+  main pre { overflow-x: auto; max-width: 100%; }
+  main img, main svg { max-width: 100%; }
+  /* Top bar fits a phone: settings/theme live in the drawer. */
+  #top-settings-btn, #theme-mode-system-indicator { display: none; }
+}

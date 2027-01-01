@@ -417,7 +417,7 @@ app.get('/api/horizon/infra-summary', async (req, res) => {
 app.get('/api/health', async (_req, res) => {
   try {
     await pool.query('SELECT 1');
-    res.json({ status: 'healthy', database: 'connected', version: '1.0.0', novaEngine: novaEngineStats() });
+    res.json({ status: 'healthy', database: 'connected', version: '1.1.0', novaEngine: novaEngineStats() });
   } catch {
     res.status(503).json({ status: 'unhealthy', database: 'unavailable' });
   }
@@ -480,6 +480,11 @@ async function consumeTotp(user: any, code: unknown): Promise<boolean> {
 
 app.get('/api/auth/config', async (_req, res) => {
   const external = externalOidcConfig(process.env);
+  // GUI first-admin: a fresh install has no users, so the console
+  // offers account creation instead of a dead login form. Once any
+  // user exists this is false forever and setup closes.
+  const userCount = await pool.query('SELECT COUNT(*)::int AS n FROM users')
+    .then((r) => r.rows[0].n).catch(() => -1);
   const mailSettings = await loadMailSettings(pool, process.env).catch(() => null);
   const emailDelivery = mailSettings
     ? (!mailSettings.fromAddress ? 'not-configured'
@@ -495,7 +500,52 @@ app.get('/api/auth/config', async (_req, res) => {
     adminTotpRequired: requireAdminTotp(),
     sessionTimeoutMinutes: SESSION_TIMEOUT_MINUTES,
     passwordMinLength: 12,
+    needsSetup: userCount === 0,
   });
+});
+
+// GUI first-admin setup: only while the users table is empty. The
+// advisory lock + recount inside one transaction means two racing
+// setup requests cannot both create an administrator; the loser
+// gets the same closed response as any later caller.
+app.post('/api/auth/setup', loginRateLimit, async (req, res) => {
+  const email = String(req.body?.email || '').trim().toLowerCase().slice(0, 320);
+  const displayName = String(req.body?.displayName || '').trim().slice(0, 120) || 'Nova Administrator';
+  const password = String(req.body?.password || '');
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return res.status(400).json({ error: 'Enter a valid email address' });
+  }
+  if (password.length < 12 || Buffer.byteLength(password, 'utf8') > 72) {
+    return res.status(400).json({ error: 'Password must be at least 12 characters' });
+  }
+  const passwordHash = await bcrypt.hash(password, 12);
+  const client = await pool.connect();
+  let user: any = null;
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', ['novacloud-first-admin']);
+    const count = await client.query('SELECT COUNT(*)::int AS n FROM users');
+    if (count.rows[0].n > 0) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Setup is already complete. Sign in instead.' });
+    }
+    const inserted = await client.query(
+      `INSERT INTO users (email, display_name, password_hash, role, email_verified_at, password_changed_at)
+       VALUES ($1, $2, $3, 'admin', NOW(), NOW())
+       RETURNING id, email, display_name, role, email_verified_at, must_change_password, totp_enabled`,
+      [email, displayName, passwordHash],
+    );
+    user = inserted.rows[0];
+    await client.query('COMMIT');
+  } catch {
+    await client.query('ROLLBACK').catch(() => undefined);
+    return res.status(500).json({ error: 'Setup failed. Please try again.' });
+  } finally {
+    client.release();
+  }
+  await establishSession(req, user);
+  await auditAuth(req, 'auth.setup', user.email);
+  res.status(201).json({ user: publicUser(user) });
 });
 
 app.post('/api/auth/login', loginRateLimit, async (req, res) => {

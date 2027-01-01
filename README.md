@@ -21,6 +21,17 @@ Linux host primitives
 KVM/QEMU | qcow2 | Linux bridge/TAP | nftables | filesystems
 ```
 
+**v1.1.0 — mobile dashboard + GUI first-admin.** At <=768px the
+console gets a bottom nav (Home / Compute / Apps / Network / More),
+the sidebar becomes a slide-in drawer, content stacks and the page
+never scrolls sideways; desktop is unchanged. A fresh install with
+no users now offers **Create your administrator account** in the
+GUI (`POST /api/auth/setup`, only while the users table is empty,
+race-safe; `needsSetup` in `GET /api/auth/config`) — no CLI or
+seeded-admin step needed, and setup closes permanently once the
+first admin exists. Verified at 360/390/430px and desktop. Not
+full production: real-host tests remain Gustavo-side.
+
 Nova owns the API contract, host registration, resource state, lifecycle operations, job tracking, audit records, image catalog, network model, storage model, permissions, and licensing. Linux/KVM/QEMU are execution primitives underneath Nova; no third-party cloud-management API is required by the control plane.
 
 ## Current native compute foundation

@@ -18,6 +18,7 @@ import {
   LogOut,
   Building2,
   Key,
+  Menu,
 } from 'lucide-react';
 import { Environment, Region, NotificationItem } from '../types';
 
@@ -42,6 +43,7 @@ interface TopNavProps {
   onToggleTheme?: () => void;
   onNavigate?: (view: any) => void;
   onOpenCreateResource?: () => void;
+  onOpenMobileNav?: () => void;
 }
 
 export const TopNav: React.FC<TopNavProps> = ({
@@ -65,6 +67,7 @@ export const TopNav: React.FC<TopNavProps> = ({
   onToggleTheme,
   onNavigate,
   onOpenCreateResource,
+  onOpenMobileNav,
 }) => {
   const [isEnvMenuOpen, setIsEnvMenuOpen] = useState(false);
   const [isRegionMenuOpen, setIsRegionMenuOpen] = useState(false);
@@ -112,7 +115,15 @@ export const TopNav: React.FC<TopNavProps> = ({
       }`}
     >
       {/* Left: Brand Identity & Quick Switchers */}
-      <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+      <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+        <button
+          id="mobile-nav-open-btn"
+          onClick={onOpenMobileNav}
+          aria-label="Open navigation"
+          className={`mobile-only items-center justify-center p-1.5 rounded border transition-colors cursor-pointer ${isLight ? 'text-slate-700 border-slate-200 hover:bg-slate-100' : 'text-slate-300 border-slate-800 hover:bg-slate-900'}`}
+        >
+          <Menu className="w-4 h-4" />
+        </button>
         <button
           id="cyverax-logo-button"
           onClick={() => safeNavigate('home')}
@@ -249,7 +260,7 @@ export const TopNav: React.FC<TopNavProps> = ({
         </div>
 
         {/* Environment Selector */}
-        <div className="relative">
+        <div className="relative hidden md:block">
           <button
             id="env-selector-btn"
             onClick={() => setIsEnvMenuOpen(!isEnvMenuOpen)}
@@ -315,7 +326,7 @@ export const TopNav: React.FC<TopNavProps> = ({
         </div>
 
         {/* Region Selector */}
-        <div className="relative hidden sm:block">
+        <div className="relative hidden lg:block">
           <button
             id="region-selector-btn"
             onClick={() => setIsRegionMenuOpen(!isRegionMenuOpen)}
@@ -375,7 +386,7 @@ export const TopNav: React.FC<TopNavProps> = ({
       </div>
 
       {/* Middle: Global Omnisearch Bar */}
-      <div className="flex-1 max-w-xl mx-2 sm:mx-6">
+      <div className="flex-1 min-w-0 max-w-xl mx-2 sm:mx-6">
         <button
           id="global-search-bar-trigger"
           onClick={onOpenCommandPalette}
@@ -385,9 +396,9 @@ export const TopNav: React.FC<TopNavProps> = ({
               : 'bg-slate-900 hover:bg-slate-850 border-slate-800 hover:border-slate-700 text-slate-400'
           }`}
         >
-          <div className="flex items-center gap-2 truncate">
+          <div className="flex items-center gap-2 truncate min-w-0">
             <Search className="w-3.5 h-3.5 text-slate-400 group-hover:text-cyan-500 transition-colors shrink-0" />
-            <span className="truncate">Search services, resources, docs, commands...</span>
+            <span className="truncate hidden min-[560px]:inline">Search services, resources, docs, commands...</span><span className="truncate min-[560px]:hidden">Search</span>
           </div>
           <div className="flex items-center gap-1 shrink-0 ml-2">
             <kbd
@@ -464,7 +475,7 @@ export const TopNav: React.FC<TopNavProps> = ({
 
         {/* Settings */}
         <button
-          id="top-settings-btn"
+          id="top-settings-btn" data-mobile-hide="1"
           onClick={() => safeNavigate('settings')}
           className={`p-1.5 rounded border transition-colors cursor-pointer ${
             isLight
@@ -496,7 +507,7 @@ export const TopNav: React.FC<TopNavProps> = ({
 
           {isUserMenuOpen && (
             <div
-              className={`absolute right-0 mt-1.5 w-64 rounded-md shadow-2xl py-1.5 z-50 text-xs border ${
+              className={`absolute right-0 mt-1.5 w-64 max-w-[calc(100vw-2rem)] rounded-md shadow-2xl py-1.5 z-50 text-xs border ${
                 isLight ? 'bg-white border-slate-200 text-slate-800' : 'bg-slate-900 border-slate-800 text-slate-200'
               }`}
               onMouseLeave={() => setIsUserMenuOpen(false)}

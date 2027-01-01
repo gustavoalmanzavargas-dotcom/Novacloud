@@ -40,6 +40,7 @@ interface LeftSidebarProps {
   appsDegraded?: boolean;
   themeMode?: 'dark' | 'light';
   onOpenCreateResource?: () => void;
+  mobileOpen?: boolean;
 }
 
 export const LeftSidebar: React.FC<LeftSidebarProps> = ({
@@ -50,6 +51,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   collapsed,
   setIsCollapsed,
   onToggleCollapse,
+  mobileOpen = false,
   alertsCount = 2,
   appsDegraded = true,
   themeMode = 'dark',
@@ -116,7 +118,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   return (
     <aside
       id="cyverax-left-sidebar"
-      className={`flex flex-col justify-between transition-all duration-200 z-20 select-none border-r shrink-0 ${
+      className={`${mobileOpen ? 'mobile-drawer-open' : ''} flex flex-col justify-between transition-all duration-200 z-20 select-none border-r shrink-0 ${
         isLight ? 'bg-white border-slate-200 text-slate-800' : 'bg-slate-950 border-slate-800/80 text-slate-200'
       } ${collapsedState ? 'w-14' : 'w-64'}`}
     >
