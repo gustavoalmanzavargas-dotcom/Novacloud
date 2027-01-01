@@ -201,6 +201,21 @@ test('load balancer: validation defaults and refusals', () => {
   assert.equal(config.targets[0].port, 8080); // defaults to listener port
   assert.equal(config.enabled, true);
   assert.equal(config.algorithm, 'round_robin'); // default, incl. old records
+  assert.deepEqual(config.targets.map((t) => [t.maxConnections, t.draining]),
+    [[0, false], [0, false]]); // old records: unlimited, not draining
+  const capped = validateLoadBalancer({
+    name: 'web', listenerPort: 80,
+    targets: [{ ip: '10.0.0.2', maxConnections: 5, draining: true }],
+  });
+  assert.deepEqual([capped.targets[0].maxConnections, capped.targets[0].draining], [5, true]);
+  for (const maxConnections of [-1, 10001, 1.5, 'many']) {
+    assert.throws(() => validateLoadBalancer({
+      name: 'web', listenerPort: 80, targets: [{ ip: '10.0.0.2', maxConnections }],
+    }), /maxConnections .* between 0/);
+  }
+  assert.throws(() => validateLoadBalancer({
+    name: 'web', listenerPort: 80, targets: [{ ip: '10.0.0.2', draining: 'yes' }],
+  }), /draining .* true or false/);
   assert.deepEqual(config.healthCheck, {
     intervalSeconds: 10, timeoutSeconds: 3, unhealthyThreshold: 2, healthyThreshold: 1,
   });

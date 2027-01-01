@@ -4,7 +4,8 @@
 // round-robin (default), least-connections, source-IP hash
 // (sticky per client address), or weighted round-robin (smooth,
 // per-target weight) to a target that is not
-// known-unhealthy, retries the
+// known-unhealthy, not draining and under its maxConnections cap
+// (pending connects reserve their slot at pick time), retries the
 // next target when a connect fails before any client bytes move, and
 // runs TCP health checks on the configured interval/thresholds.
 // Pure Node net; no fake success — start() rejects when the listen
@@ -26,12 +27,16 @@ export interface LoadBalancerTargetState {
   ip: string;
   port: number;
   weight: number;
+  maxConnections: number;
+  draining: boolean;
   health: LoadBalancerTargetHealth;
   consecutiveSuccesses: number;
   consecutiveFailures: number;
   connections: number;
   /** Live proxied connections right now (runtime only). */
   activeConnections: number;
+  /** Connects in flight, slot reserved at pick time (runtime only). */
+  pendingConnections: number;
   connectFailures: number;
   lastCheckedAt: string | null;
   lastError: string | null;
@@ -44,6 +49,8 @@ export interface RunningLoadBalancer {
   targets: LoadBalancerTargetState[];
   totalConnections: number;
   refusedNoHealthyTarget: number;
+  /** Refused because every non-unhealthy target was draining/at cap. */
+  refusedNoEligibleTarget: number;
   startedAt: string;
   /** Run one health-check pass now (also runs on the interval). */
   checkHealthNow: () => Promise<void>;
@@ -83,11 +90,16 @@ export function startLoadBalancer(
     // Records stored before weights existed have no field: weight 1.
     weight: Number.isInteger(target.weight) && target.weight >= 1 && target.weight <= 100
       ? target.weight : 1,
+    maxConnections: Number.isInteger(target.maxConnections)
+      && target.maxConnections >= 0 && target.maxConnections <= 10000
+      ? target.maxConnections : 0,
+    draining: target.draining === true,
     health: 'unknown',
     consecutiveSuccesses: 0,
     consecutiveFailures: 0,
     connections: 0,
     activeConnections: 0,
+    pendingConnections: 0,
     connectFailures: 0,
     lastCheckedAt: null,
     lastError: null,
@@ -96,6 +108,7 @@ export function startLoadBalancer(
   let currentWeights: number[] = targets.map(() => 0);
   let totalConnections = 0;
   let refusedNoHealthyTarget = 0;
+  let refusedNoEligibleTarget = 0;
   let healthTimer: NodeJS.Timeout | null = null;
   let closed = false;
 
@@ -126,8 +139,15 @@ export function startLoadBalancer(
     client.pause();
     const tried = new Set<number>();
     const attempt = (): void => {
+      // Eligible = not tried, not known-unhealthy, not draining, and
+      // under its connection cap counting pending connects (slot is
+      // reserved at pick time, so a burst cannot overshoot the cap
+      // or pile onto one least-connections target before connects land).
       const health = targets.map((target, index) => (
-        tried.has(index) ? 'unhealthy' as const : target.health));
+        tried.has(index) || target.draining
+        || (target.maxConnections > 0
+          && target.activeConnections + target.pendingConnections >= target.maxConnections)
+          ? 'unhealthy' as const : target.health));
       // Records stored before algorithms existed have no field:
       // they were round-robin, and stay round-robin.
       const weighted = config.algorithm === 'weighted_round_robin'
@@ -138,28 +158,43 @@ export function startLoadBalancer(
       const pick = weighted
         ?? (config.algorithm === 'least_connections'
           ? pickLeastConnectionsTarget(
-            health, targets.map((target) => target.activeConnections), cursor)
+            health,
+            targets.map((target) => target.activeConnections + target.pendingConnections),
+            cursor)
           : config.algorithm === 'source_ip_hash'
             ? pickSourceIpHashTarget(health, client.remoteAddress || '')
             : pickLoadBalancerTarget(health, cursor));
       if (!pick) {
-        refusedNoHealthyTarget += 1;
+        // Honest split: all known-unhealthy/tried vs some healthy but
+        // draining or at their connection cap.
+        if (targets.some((target, index) => !tried.has(index)
+          && target.health !== 'unhealthy')) refusedNoEligibleTarget += 1;
+        else refusedNoHealthyTarget += 1;
         client.destroy();
         return;
       }
       cursor = pick.nextCursor;
       tried.add(pick.index);
       const target = targets[pick.index];
+      target.pendingConnections += 1;
       const upstream = net.connect({ host: target.ip, port: target.port });
       let connected = false;
       let countedActive = false;
+      let countedPending = true;
+      const releasePending = () => {
+        if (!countedPending) return;
+        countedPending = false;
+        target.pendingConnections = Math.max(0, target.pendingConnections - 1);
+      };
       const releaseActive = () => {
+        releasePending();
         if (!countedActive) return;
         countedActive = false;
         target.activeConnections = Math.max(0, target.activeConnections - 1);
       };
       upstream.once('connect', () => {
         connected = true;
+        releasePending();
         countedActive = true;
         target.connections += 1;
         target.activeConnections += 1;
@@ -176,6 +211,7 @@ export function startLoadBalancer(
         }
         // Connect failed before any client bytes moved: count it
         // toward health and retry the next target.
+        releasePending();
         target.connectFailures += 1;
         target.consecutiveFailures += 1;
         target.consecutiveSuccesses = 0;
@@ -209,6 +245,7 @@ export function startLoadBalancer(
         targets,
         get totalConnections() { return totalConnections; },
         get refusedNoHealthyTarget() { return refusedNoHealthyTarget; },
+        get refusedNoEligibleTarget() { return refusedNoEligibleTarget; },
         startedAt: new Date().toISOString(),
         checkHealthNow,
         close: () => new Promise<void>((done) => {

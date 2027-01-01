@@ -858,15 +858,19 @@ function loadBalancerView(item: NovaLoadBalancer) {
     running: Boolean(running),
     totalConnections: running?.totalConnections ?? 0,
     refusedNoHealthyTarget: running?.refusedNoHealthyTarget ?? 0,
+    refusedNoEligibleTarget: running?.refusedNoEligibleTarget ?? 0,
     targetStates: item.targets.map((target) => {
       const state = running?.targets.find(
         (entry) => entry.ip === target.ip && entry.port === target.port);
       return state ? { ...state } : {
         ip: target.ip, port: target.port,
         weight: Number.isInteger(target.weight) ? target.weight : 1,
+        maxConnections: Number.isInteger(target.maxConnections) ? target.maxConnections : 0,
+        draining: target.draining === true,
         health: 'unknown' as const,
         consecutiveSuccesses: 0, consecutiveFailures: 0, connections: 0,
         activeConnections: 0,
+        pendingConnections: 0,
         connectFailures: 0, lastCheckedAt: null, lastError: null,
       };
     }),
