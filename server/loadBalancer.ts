@@ -1,8 +1,9 @@
 // NovaCloud internal TCP load balancer runtime — the real proxy behind
 // the load-balancer records the Nova Agent stores. Listens on one
 // address (the tenant bridge gateway), proxies each TCP connection
-// round-robin (default), least-connections, or source-IP hash
-// (sticky per client address) to a target that is not
+// round-robin (default), least-connections, source-IP hash
+// (sticky per client address), or weighted round-robin (smooth,
+// per-target weight) to a target that is not
 // known-unhealthy, retries the
 // next target when a connect fails before any client bytes move, and
 // runs TCP health checks on the configured interval/thresholds.
@@ -15,6 +16,7 @@ import {
   pickLeastConnectionsTarget,
   pickLoadBalancerTarget,
   pickSourceIpHashTarget,
+  pickWeightedRoundRobinTarget,
   type LoadBalancerAlgorithm,
   type LoadBalancerConfig,
   type LoadBalancerTargetHealth,
@@ -23,6 +25,7 @@ import {
 export interface LoadBalancerTargetState {
   ip: string;
   port: number;
+  weight: number;
   health: LoadBalancerTargetHealth;
   consecutiveSuccesses: number;
   consecutiveFailures: number;
@@ -77,6 +80,9 @@ export function startLoadBalancer(
   const targets: LoadBalancerTargetState[] = config.targets.map((target) => ({
     ip: target.ip,
     port: target.port,
+    // Records stored before weights existed have no field: weight 1.
+    weight: Number.isInteger(target.weight) && target.weight >= 1 && target.weight <= 100
+      ? target.weight : 1,
     health: 'unknown',
     consecutiveSuccesses: 0,
     consecutiveFailures: 0,
@@ -87,6 +93,7 @@ export function startLoadBalancer(
     lastError: null,
   }));
   let cursor = 0;
+  let currentWeights: number[] = targets.map(() => 0);
   let totalConnections = 0;
   let refusedNoHealthyTarget = 0;
   let healthTimer: NodeJS.Timeout | null = null;
@@ -123,12 +130,18 @@ export function startLoadBalancer(
         tried.has(index) ? 'unhealthy' as const : target.health));
       // Records stored before algorithms existed have no field:
       // they were round-robin, and stay round-robin.
-      const pick = config.algorithm === 'least_connections'
-        ? pickLeastConnectionsTarget(
-          health, targets.map((target) => target.activeConnections), cursor)
-        : config.algorithm === 'source_ip_hash'
-          ? pickSourceIpHashTarget(health, client.remoteAddress || '')
-          : pickLoadBalancerTarget(health, cursor);
+      const weighted = config.algorithm === 'weighted_round_robin'
+        ? pickWeightedRoundRobinTarget(
+          health, targets.map((target) => target.weight), currentWeights)
+        : null;
+      if (weighted) currentWeights = weighted.nextCurrentWeights;
+      const pick = weighted
+        ?? (config.algorithm === 'least_connections'
+          ? pickLeastConnectionsTarget(
+            health, targets.map((target) => target.activeConnections), cursor)
+          : config.algorithm === 'source_ip_hash'
+            ? pickSourceIpHashTarget(health, client.remoteAddress || '')
+            : pickLoadBalancerTarget(health, cursor));
       if (!pick) {
         refusedNoHealthyTarget += 1;
         client.destroy();
@@ -191,6 +204,7 @@ export function startLoadBalancer(
         listenerPort: config.listenerPort,
         algorithm: config.algorithm === 'least_connections'
           || config.algorithm === 'source_ip_hash'
+          || config.algorithm === 'weighted_round_robin'
           ? config.algorithm : 'round_robin',
         targets,
         get totalConnections() { return totalConnections; },

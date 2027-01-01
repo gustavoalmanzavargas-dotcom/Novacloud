@@ -67,7 +67,7 @@ this console.
 ## Load balancers (internal TCP)
 
 - `POST /api/networking/load-balancers` with `{networkId, name,
-  listenerPort, targets: [{ip, port?}], healthCheck?, enabled?,
+  listenerPort, targets: [{ip, port?, weight?}], healthCheck?, enabled?,
   algorithm?}` creates an internal TCP load balancer: the Nova Agent
   listens on the tenant network's gateway address (the bridge address
   guests already route to) and proxies each connection to a target
@@ -78,8 +78,14 @@ this console.
   `algorithm: "source_ip_hash"` for sticky sessions: the client
   address hashes to the same target every connection while the
   target set/health are stable, scanning forward past unhealthy
-  targets; no session table is kept.
-  Records stored before algorithms existed stay round-robin; any
+  targets; no session table is kept, or
+  `algorithm: "weighted_round_robin"` for smooth weighted
+  distribution: each target's `weight` (integer 1-100, default 1)
+  is its exact share of connections over a cycle, spread smoothly
+  (3:1 ⇒ a a b a, not a a a b); an unhealthy target's share is
+  skipped, not banked, so it does not burst on recovery.
+  Records stored before algorithms/weights existed stay
+  round-robin with weight 1; any
   other algorithm value is refused. Targets must be IPAM allocations on that
   network (allocate first, same rule as floating-IP fixed addresses);
   target port defaults to the listener port. One enabled listener per
@@ -104,8 +110,8 @@ this console.
   exposure stays floating-IP-to-one-fixed-address). No bridge
   (QEMU user NAT), a disabled record, or a gateway address the agent
   cannot bind ⇒ stored with `applied: false` and the reason, never a
-  silent success. TCP only; no TLS termination, no L7 routing, no
-  sticky sessions, no weighted targets. Real-guest proof still needs
+  silent success. TCP only; no TLS termination, no L7 routing.
+  Real-guest proof still needs
   Gustavo's host test.
 
 ## VMs: resize, volumes, graceful power

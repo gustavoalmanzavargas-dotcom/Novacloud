@@ -187,3 +187,33 @@ test('load balancer: source-ip hash pins one client to one target', async () => 
     b.server.close();
   }
 });
+
+test('load balancer: weighted round-robin live 3:1 distribution', async () => {
+  const a = await backend('a');
+  const b = await backend('b');
+  const probe = await backend('probe');
+  const listenerPort = probe.port;
+  await new Promise((resolve) => probe.server.close(resolve));
+  const config = validateLoadBalancer({
+    name: 'web', listenerPort, algorithm: 'weighted_round_robin',
+    targets: [
+      { ip: '127.0.0.1', port: a.port, weight: 3 },
+      { ip: '127.0.0.1', port: b.port, weight: 1 },
+    ],
+    healthCheck: { intervalSeconds: 60, timeoutSeconds: 2, unhealthyThreshold: 1, healthyThreshold: 1 },
+  });
+  const lb = await startLoadBalancer(config, '127.0.0.1');
+  try {
+    assert.equal(lb.algorithm, 'weighted_round_robin');
+    assert.deepEqual(lb.targets.map((t) => t.weight), [3, 1]);
+    await lb.checkHealthNow();
+    const answers = [];
+    for (let i = 0; i < 8; i += 1) answers.push(await request(listenerPort));
+    assert.deepEqual(answers, ['a', 'a', 'b', 'a', 'a', 'a', 'b', 'a']);
+    assert.deepEqual(lb.targets.map((t) => t.connections), [6, 2]);
+  } finally {
+    await lb.close();
+    a.server.close();
+    b.server.close();
+  }
+});

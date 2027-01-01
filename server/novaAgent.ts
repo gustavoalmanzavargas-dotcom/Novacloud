@@ -862,7 +862,9 @@ function loadBalancerView(item: NovaLoadBalancer) {
       const state = running?.targets.find(
         (entry) => entry.ip === target.ip && entry.port === target.port);
       return state ? { ...state } : {
-        ip: target.ip, port: target.port, health: 'unknown' as const,
+        ip: target.ip, port: target.port,
+        weight: Number.isInteger(target.weight) ? target.weight : 1,
+        health: 'unknown' as const,
         consecutiveSuccesses: 0, consecutiveFailures: 0, connections: 0,
         activeConnections: 0,
         connectFailures: 0, lastCheckedAt: null, lastError: null,
@@ -911,7 +913,7 @@ async function applyLoadBalancer(item: NovaLoadBalancer) {
     runningLoadBalancers.set(item.id, running);
     return done(true,
       `Listening on ${network.gateway}:${item.listenerPort} (internal), `
-      + `${item.algorithm === 'least_connections' ? 'least-connections' : item.algorithm === 'source_ip_hash' ? 'source-IP hash' : 'round-robin'} `
+      + `${item.algorithm === 'least_connections' ? 'least-connections' : item.algorithm === 'source_ip_hash' ? 'source-IP hash' : item.algorithm === 'weighted_round_robin' ? 'weighted round-robin' : 'round-robin'} `
       + `to ${item.targets.length} target(s) with TCP health checks.`);
   } catch (error) {
     return done(false,
