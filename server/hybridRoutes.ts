@@ -1908,7 +1908,7 @@ export function registerHybridRoutes(app: Express, deps: HybridDeps): void {
     const token = String(req.query.access_token
       || String(req.header('authorization') || '').replace(/^Bearer\s+/i, ''));
     const verdict = verifyWopiToken(wopiKey, token, req.params.id);
-    if (!verdict.ok) {
+    if (verdict.ok === false) {
       res.status(401).json({ error: verdict.reason });
       return null;
     }
