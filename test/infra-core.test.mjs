@@ -7,6 +7,7 @@ import {
   renderContainerNetworkUnit, renderDnsmasqConfig, renderFloatingNft,
   renderNftables,
   pickLeastConnectionsTarget, pickLoadBalancerTarget, pickSourceIpHashTarget,
+  pickWeightedRoundRobinTarget,
   validateContainerResize, validateDhcpConfig,
   validateFirewallRule, validateLoadBalancer,
   validateVmResize,
@@ -237,7 +238,7 @@ test('load balancer: least-connections pick, validation, unhealthy skipped', () 
   assert.throws(() => validateLoadBalancer({
     name: 'web', listenerPort: 80, algorithm: 'sticky',
     targets: [{ ip: '10.0.0.2' }],
-  }), /algorithm must be round_robin, least_connections or source_ip_hash/);
+  }), /algorithm must be round_robin, least_connections, source_ip_hash or weighted_round_robin/);
   // Fewest active wins regardless of cursor.
   assert.deepEqual(
     pickLeastConnectionsTarget(['healthy', 'healthy'], [3, 1], 0),
@@ -287,4 +288,47 @@ test('load balancer: source-ip hash is sticky, skips unhealthy, validates', () =
   assert.deepEqual(pickSourceIpHashTarget(down, '10.200.20.50'), moved);
   assert.equal(pickSourceIpHashTarget(['unhealthy'], '10.0.0.9'), null);
   assert.equal(pickSourceIpHashTarget([], '10.0.0.9'), null);
+});
+
+test('load balancer: weighted round-robin smooth proportion, validation', () => {
+  const config = validateLoadBalancer({
+    name: 'web', listenerPort: 80, algorithm: 'weighted_round_robin',
+    targets: [{ ip: '10.0.0.2', weight: 3 }, { ip: '10.0.0.3' }],
+  });
+  assert.equal(config.algorithm, 'weighted_round_robin');
+  assert.deepEqual(config.targets.map((t) => t.weight), [3, 1]); // omitted = 1
+  for (const weight of [0, 101, 1.5, 'heavy']) {
+    assert.throws(() => validateLoadBalancer({
+      name: 'web', listenerPort: 80,
+      targets: [{ ip: '10.0.0.2', weight }],
+    }), /weight .* between 1 and 100/);
+  }
+  // Smooth 3:1 — a a b a repeating, exact proportion, no burst.
+  let current = [0, 0];
+  const picks = [];
+  for (let i = 0; i < 8; i += 1) {
+    const pick = pickWeightedRoundRobinTarget(['healthy', 'healthy'], [3, 1], current);
+    picks.push(pick.index);
+    current = pick.nextCurrentWeights;
+  }
+  assert.deepEqual(picks, [0, 0, 1, 0, 0, 0, 1, 0]);
+  assert.deepEqual(current, [0, 0]); // full cycles return to zero
+  // Equal weights alternate like plain round-robin.
+  current = [0, 0];
+  const equal = [];
+  for (let i = 0; i < 4; i += 1) {
+    const pick = pickWeightedRoundRobinTarget(['healthy', 'healthy'], [1, 1], current);
+    equal.push(pick.index);
+    current = pick.nextCurrentWeights;
+  }
+  assert.deepEqual(equal, [0, 1, 0, 1]);
+  // Unhealthy target never wins and its score is untouched, so it
+  // resumes its share on recovery instead of bursting to catch up.
+  const skipped = pickWeightedRoundRobinTarget(['unhealthy', 'healthy'], [100, 1], [7, 0]);
+  assert.equal(skipped.index, 1);
+  assert.equal(skipped.nextCurrentWeights[0], 7);
+  assert.equal(pickWeightedRoundRobinTarget(['unhealthy'], [5], [0]), null);
+  assert.equal(pickWeightedRoundRobinTarget([], [], []), null);
+  // Invalid stored weight counts as 1, never throws.
+  assert.equal(pickWeightedRoundRobinTarget(['healthy'], [0], [0]).index, 0);
 });

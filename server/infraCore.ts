@@ -512,20 +512,21 @@ export function renderFloatingNft(mappings: FloatingMapping[]): string {
 // An internal load balancer listens on the tenant network's gateway
 // address (the bridge address guests already route to) and proxies TCP
 // to IPAM-allocated targets on that network, round-robin by default or
-// least-connections / source-IP hash when configured. The agent owns
+// least-connections / source-IP hash / weighted round-robin (per-target
+// weight) when configured. The agent owns
 // the real proxy + TCP health checks (server/loadBalancer.ts); this core
 // only validates the shape and picks targets. No public VIP is claimed:
 // a floating IP cannot point at the gateway (it is not an allocation),
 // so external exposure stays floating-IP-to-one-fixed-address for now.
 
-export interface LoadBalancerTarget { ip: string; port: number }
+export interface LoadBalancerTarget { ip: string; port: number; weight: number }
 export interface LoadBalancerHealthCheck {
   intervalSeconds: number;
   timeoutSeconds: number;
   unhealthyThreshold: number;
   healthyThreshold: number;
 }
-export type LoadBalancerAlgorithm = 'round_robin' | 'least_connections' | 'source_ip_hash';
+export type LoadBalancerAlgorithm = 'round_robin' | 'least_connections' | 'source_ip_hash' | 'weighted_round_robin';
 
 export interface LoadBalancerConfig {
   name: string;
@@ -558,10 +559,15 @@ export function validateLoadBalancer(input: any): LoadBalancerConfig {
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
       throw new Error(`Load balancer target port for ${ip} must be between 1 and 65535`);
     }
+    const weight = raw?.weight === undefined || raw?.weight === null || raw?.weight === ''
+      ? 1 : Number(raw.weight);
+    if (!Number.isInteger(weight) || weight < 1 || weight > 100) {
+      throw new Error(`Load balancer target weight for ${ip} must be an integer between 1 and 100`);
+    }
     const key = `${ip}:${port}`;
     if (seen.has(key)) throw new Error(`Duplicate load balancer target ${key}`);
     seen.add(key);
-    return { ip, port };
+    return { ip, port, weight };
   });
   const hc = input?.healthCheck || {};
   const healthCheck: LoadBalancerHealthCheck = {
@@ -588,8 +594,8 @@ export function validateLoadBalancer(input: any): LoadBalancerConfig {
   const rawAlgorithm = input?.algorithm;
   if (rawAlgorithm !== undefined && rawAlgorithm !== null && rawAlgorithm !== ''
     && rawAlgorithm !== 'round_robin' && rawAlgorithm !== 'least_connections'
-    && rawAlgorithm !== 'source_ip_hash') {
-    throw new Error('Load balancer algorithm must be round_robin, least_connections or source_ip_hash');
+    && rawAlgorithm !== 'source_ip_hash' && rawAlgorithm !== 'weighted_round_robin') {
+    throw new Error('Load balancer algorithm must be round_robin, least_connections, source_ip_hash or weighted_round_robin');
   }
   return {
     name,
@@ -598,6 +604,7 @@ export function validateLoadBalancer(input: any): LoadBalancerConfig {
     healthCheck,
     enabled: input?.enabled === undefined ? true : Boolean(input.enabled),
     algorithm: rawAlgorithm === 'least_connections' || rawAlgorithm === 'source_ip_hash'
+      || rawAlgorithm === 'weighted_round_robin'
       ? rawAlgorithm : 'round_robin',
   };
 }
@@ -693,4 +700,46 @@ export function pickSourceIpHashTarget(
     }
   }
   return null;
+}
+
+/**
+ * Weighted round-robin pick (smooth, nginx-style): each eligible
+ * (not known-unhealthy) target's running score grows by its weight,
+ * the highest score wins (ties: lowest index), and the winner's score
+ * drops by the total eligible weight. Over a full cycle each target
+ * receives connections in exact proportion to its weight, spread
+ * smoothly instead of in bursts (weights 3:1 => a a b a, not a a a b).
+ * Weights are validated 1-100 at config time; an invalid weight here
+ * counts as 1. The caller owns the score array (runtime only, one
+ * entry per target, starts at zeros) and stores nextCurrentWeights
+ * for the next pick; an unhealthy target's score is left untouched,
+ * so it resumes its share when it recovers instead of bursting to
+ * catch up. Null when every target is unhealthy or there are none.
+ */
+export function pickWeightedRoundRobinTarget(
+  health: LoadBalancerTargetHealth[],
+  weights: number[],
+  currentWeights: number[],
+): { index: number; nextCursor: number; nextCurrentWeights: number[] } | null {
+  if (!health.length) return null;
+  const weightOf = (index: number): number => {
+    const raw = weights[index];
+    return Number.isInteger(raw) && raw >= 1 && raw <= 100 ? raw : 1;
+  };
+  const next = health.map((_, index) => {
+    const raw = currentWeights[index];
+    return Number.isFinite(raw) ? raw : 0;
+  });
+  let total = 0;
+  let best: number | null = null;
+  for (let index = 0; index < health.length; index += 1) {
+    if (health[index] === 'unhealthy') continue;
+    const weight = weightOf(index);
+    total += weight;
+    next[index] += weight;
+    if (best === null || next[index] > next[best]) best = index;
+  }
+  if (best === null) return null;
+  next[best] -= total;
+  return { index: best, nextCursor: (best + 1) % health.length, nextCurrentWeights: next };
 }
