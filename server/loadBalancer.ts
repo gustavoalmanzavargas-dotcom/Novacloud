@@ -6,8 +6,11 @@
 // per-target weight) to a target that is not
 // known-unhealthy, not draining and under its maxConnections cap
 // (pending connects reserve their slot at pick time), retries the
-// next target when a connect fails before any client bytes move, and
-// runs TCP health checks on the configured interval/thresholds.
+// next target when a connect fails (or times out at the health-check
+// timeout, so a blackholed target cannot stall the client) before
+// any client bytes move, and runs TCP health checks on the
+// configured interval/thresholds. close() terminates live proxied
+// connections so reconfiguring/removing a balancer never hangs.
 // Pure Node net; no fake success — start() rejects when the listen
 // address cannot be bound, and the agent reports applied:false.
 // Proprietary, not open source.
@@ -111,6 +114,7 @@ export function startLoadBalancer(
   let refusedNoEligibleTarget = 0;
   let healthTimer: NodeJS.Timeout | null = null;
   let closed = false;
+  const liveClients = new Set<net.Socket>();
 
   const checkHealthNow = async (): Promise<void> => {
     await Promise.all(targets.map(async (target) => {
@@ -136,6 +140,8 @@ export function startLoadBalancer(
   };
 
   const server = net.createServer((client) => {
+    liveClients.add(client);
+    client.once('close', () => liveClients.delete(client));
     client.pause();
     const tried = new Set<number>();
     const attempt = (): void => {
@@ -178,6 +184,13 @@ export function startLoadBalancer(
       const target = targets[pick.index];
       target.pendingConnections += 1;
       const upstream = net.connect({ host: target.ip, port: target.port });
+      // Connect deadline: a target that silently drops SYNs would
+      // otherwise stall this client until the OS TCP timeout
+      // (minutes) instead of failing over to the next target.
+      upstream.setTimeout(config.healthCheck.timeoutSeconds * 1000, () => {
+        upstream.destroy(new Error(
+          `connect timed out after ${config.healthCheck.timeoutSeconds}s`));
+      });
       let connected = false;
       let countedActive = false;
       let countedPending = true;
@@ -193,6 +206,7 @@ export function startLoadBalancer(
         target.activeConnections = Math.max(0, target.activeConnections - 1);
       };
       upstream.once('connect', () => {
+        upstream.setTimeout(0);
         connected = true;
         releasePending();
         countedActive = true;
@@ -252,6 +266,10 @@ export function startLoadBalancer(
           if (closed) return done();
           closed = true;
           if (healthTimer) clearInterval(healthTimer);
+          // server.close() alone waits forever on idle proxied
+          // connections; terminate them so removal/reconfigure
+          // completes and the listener port is actually freed.
+          for (const client of liveClients) client.destroy();
           server.close(() => done());
         }),
       });

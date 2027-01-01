@@ -104,7 +104,12 @@ this console.
   unhealthyThreshold, healthyThreshold}`, defaults 10/3/2/1). A target
   crossing the unhealthy threshold is skipped; a connect failure on a
   live connection retries the next target before any client bytes
-  move and counts toward health. `GET /api/networking/load-balancers`
+  move and counts toward health. Upstream connects carry the
+  health-check timeout as a connect deadline, so a target that
+  silently drops SYNs fails over instead of stalling the client
+  until the OS TCP timeout. Stopping/removing/restarting a balancer
+  terminates its live proxied connections, so `close()` never hangs
+  on an idle connection and the listener port is actually freed. `GET /api/networking/load-balancers`
   reports live `running`, per-target health/connections/last error,
   and totals — runtime state only, never persisted as fact.
 - `PUT /api/networking/load-balancers/:id` updates name/port/targets/

@@ -298,3 +298,71 @@ test('load balancer: draining target skipped, maxConnections cap held, refusals 
     only.server.close();
   }
 });
+
+test('load balancer: close terminates live proxied connections', async () => {
+  // Backend that accepts and holds the connection open.
+  const held = net.createServer((socket) => { socket.on('data', () => {}); });
+  await new Promise((r) => held.listen(0, '127.0.0.1', r));
+  const probe = await backend('probe');
+  const listenerPort = probe.port;
+  await new Promise((r) => probe.server.close(r));
+  const config = validateLoadBalancer({
+    name: 'web', listenerPort,
+    targets: [{ ip: '127.0.0.1', port: held.address().port }],
+    healthCheck: { intervalSeconds: 60, timeoutSeconds: 2, unhealthyThreshold: 1, healthyThreshold: 1 },
+  });
+  const lb = await startLoadBalancer(config, '127.0.0.1');
+  const client = net.connect({ host: '127.0.0.1', port: listenerPort },
+    () => client.write('ping'));
+  client.on('error', () => {});
+  try {
+    for (let i = 0; i < 40 && lb.targets[0].activeConnections !== 1; i++)
+      await new Promise((r) => setTimeout(r, 50));
+    assert.equal(lb.targets[0].activeConnections, 1);
+    const closed = await Promise.race([
+      lb.close().then(() => true),
+      new Promise((r) => setTimeout(() => r(false), 2000)),
+    ]);
+    assert.equal(closed, true, 'close() must not hang on a live connection');
+    await Promise.race([
+      new Promise((r) => client.once('close', r)),
+      new Promise((r) => setTimeout(r, 2000)),
+    ]);
+    assert.equal(client.destroyed, true);
+  } finally {
+    client.destroy();
+    await lb.close();
+    held.close();
+  }
+});
+
+test('load balancer: blackholed target connect times out and fails over', async () => {
+  const alive = await backend('alive');
+  const probe = await backend('probe');
+  const listenerPort = probe.port;
+  await new Promise((r) => probe.server.close(r));
+  const config = validateLoadBalancer({
+    name: 'web', listenerPort,
+    targets: [
+      // Unroutable: SYNs get no answer (or an immediate route error);
+      // either way the client must reach the alive target promptly.
+      { ip: '10.255.255.1', port: 65000 },
+      { ip: '127.0.0.1', port: alive.port },
+    ],
+    // Threshold 5 keeps the blackhole eligible after one failed
+    // health probe, so the connect path itself is exercised.
+    healthCheck: { intervalSeconds: 60, timeoutSeconds: 1, unhealthyThreshold: 5, healthyThreshold: 1 },
+  });
+  const lb = await startLoadBalancer(config, '127.0.0.1');
+  try {
+    const started = Date.now();
+    assert.equal(await request(listenerPort), 'alive');
+    assert.ok(Date.now() - started < 4000,
+      'failover must happen at the connect timeout, not the OS TCP timeout');
+    assert.ok(lb.targets[0].connectFailures >= 1);
+    assert.equal(lb.targets[1].connections, 1);
+  } finally {
+    await lb.close();
+    alive.server.close();
+  }
+});
