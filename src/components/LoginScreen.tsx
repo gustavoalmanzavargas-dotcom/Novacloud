@@ -5,12 +5,13 @@ import { Cloud, Eye, EyeOff, Lock, Mail } from 'lucide-react';
 // the login-10 minimum: show-password, forgot/reset, email verification,
 // TOTP step, configured-only external sign-in, readable errors, loading
 // state, and resuming an SSO returnTo after login.
-type Mode = 'login' | 'forgot' | 'reset' | 'verify' | 'totp' | 'change' | 'enroll';
+type Mode = 'login' | 'setup' | 'forgot' | 'reset' | 'verify' | 'totp' | 'change' | 'enroll';
 
 interface AuthConfig {
   externalOidc: { configured: boolean; label?: string };
   emailDelivery: string;
   adminTotpRequired: boolean;
+  needsSetup?: boolean;
 }
 
 function queryParam(name: string): string {
@@ -29,6 +30,7 @@ export function LoginScreen({ onAuthenticated, secureOnly = false }: {
     return 'login';
   });
   const [email, setEmail] = useState('');
+  const [displayName, setDisplayName] = useState('');
   const [password, setPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -52,7 +54,12 @@ export function LoginScreen({ onAuthenticated, secureOnly = false }: {
   useEffect(() => {
     fetch('/api/auth/config')
       .then((r) => (r.ok ? r.json() : null))
-      .then((data) => setConfig(data))
+      .then((data) => {
+        setConfig(data);
+        // Fresh install: create the first administrator in the GUI
+        // instead of showing a login form nobody can pass.
+        if (data?.needsSetup && !secureOnly) setMode('setup');
+      })
       .catch(() => undefined);
     if (secureOnly) {
       fetch('/api/auth/me').then(async (r) => {
@@ -108,7 +115,10 @@ export function LoginScreen({ onAuthenticated, secureOnly = false }: {
     setSubmitting(true);
     setError('');
     try {
-      if (mode === 'login') {
+      if (mode === 'setup') {
+        const data = await post('/api/auth/setup', { email, displayName, password });
+        await afterLogin(data);
+      } else if (mode === 'login') {
         const data = await post('/api/auth/login', {
           email, password, returnTo: returnTo || undefined,
           totpCode: needsTotp ? totpCode : undefined,
@@ -189,7 +199,8 @@ export function LoginScreen({ onAuthenticated, secureOnly = false }: {
   );
 
   const headings: Record<Mode, [string, string]> = {
-    login: ['Sign in to the console', 'Use the administrator account created during installation.'],
+    login: ['Sign in to the console', 'Use your NovaCloud administrator account.'],
+    setup: ['Create your administrator account', 'First run: this account owns the console. Setup closes as soon as it is created.'],
     forgot: ['Forgot your password?', 'Enter your account email and we will send a reset link if email delivery is set up.'],
     reset: ['Set a new password', 'At least 12 characters. This link can be used once.'],
     verify: ['Verify your email', 'Confirm this address belongs to your account.'],
@@ -201,6 +212,7 @@ export function LoginScreen({ onAuthenticated, secureOnly = false }: {
   };
   const [title, subtitle] = headings[mode];
   const submitLabel = submitting ? 'Working…'
+    : mode === 'setup' ? 'Create administrator'
     : mode === 'login' ? 'Sign in'
     : mode === 'forgot' ? 'Send reset link'
     : mode === 'reset' ? 'Set new password'
@@ -211,13 +223,13 @@ export function LoginScreen({ onAuthenticated, secureOnly = false }: {
 
   return (
     <main className="min-h-screen bg-slate-950 text-white flex items-center justify-center p-5">
-      <form onSubmit={submit} className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-2xl p-8 shadow-2xl">
+      <form onSubmit={submit} className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-2xl p-5 sm:p-8 shadow-2xl">
         <div className="w-12 h-12 bg-cyan-500 rounded-xl flex items-center justify-center text-slate-950 mb-5"><Cloud /></div>
         <div className="text-xs font-mono font-bold tracking-widest text-cyan-500">CYVERAX NOVA</div>
         <h1 className="text-2xl font-bold mt-1">{title}</h1>
         <p className="text-sm text-slate-400 mt-2 mb-6">{subtitle}</p>
 
-        {(mode === 'login' || mode === 'forgot') && (
+        {(mode === 'login' || mode === 'forgot' || mode === 'setup') && (
           <>
             <label className="block text-xs font-semibold text-slate-300 mb-2">Email or username</label>
             <div className="relative mb-4">
@@ -228,6 +240,15 @@ export function LoginScreen({ onAuthenticated, secureOnly = false }: {
             </div>
           </>
         )}
+        {mode === 'setup' && (
+          <>
+            <label className="block text-xs font-semibold text-slate-300 mb-2">Your name</label>
+            <input type="text" value={displayName} autoComplete="name"
+              onChange={(e) => setDisplayName(e.target.value)}
+              className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2.5 text-sm mb-4" />
+          </>
+        )}
+        {mode === 'setup' && passwordField('Password (at least 12 characters)', password, setPassword, 'new-password')}
         {mode === 'login' && passwordField('Password', password, setPassword, 'current-password')}
         {mode === 'login' && needsTotp && (
           <>

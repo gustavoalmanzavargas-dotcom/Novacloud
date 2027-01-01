@@ -5,6 +5,7 @@ import { CommandPalette } from './components/CommandPalette';
 import { CreateResourceModal } from './components/CreateResourceModal';
 import { NovaShellDrawer } from './components/NovaShellDrawer';
 import { NotificationDrawer } from './components/NotificationDrawer';
+import { MobileBottomNav } from './components/MobileBottomNav';
 
 // Views
 import { HomeDashboard } from './components/views/HomeDashboard';
@@ -51,6 +52,7 @@ export default function App() {
 
   // App Shell States
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const getSystemTheme = (): 'dark' | 'light' => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return 'dark';
     return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
@@ -197,6 +199,7 @@ export default function App() {
   };
 
   const handleNavigate = (view: ActiveView, subTab?: string) => {
+    setMobileNavOpen(false);
     setSelectedVM(null);
     setActiveView(view);
     setActiveSubTab(subTab);
@@ -231,12 +234,17 @@ export default function App() {
         onToggleTheme={undefined}
         themeMode={themeMode}
         onNavigate={handleNavigate}
+        onOpenMobileNav={() => setMobileNavOpen(true)}
       />
 
       {/* Main Workbench Body: Sidebar + Dynamic Workspace Canvas */}
       <div className="flex-1 flex overflow-hidden">
         {/* Persistent Collapsible Left Navigation */}
+        {mobileNavOpen && (
+          <div className="mobile-drawer-overlay" onClick={() => setMobileNavOpen(false)} aria-hidden="true" />
+        )}
         <LeftSidebar
+          mobileOpen={mobileNavOpen}
           activeView={activeView}
           activeSubTab={activeSubTab}
           onNavigate={handleNavigate}
@@ -247,7 +255,7 @@ export default function App() {
         />
 
         {/* Dynamic Workspace Container */}
-        <main className="flex-1 overflow-y-auto px-4 sm:px-8 py-6">
+        <main className="mobile-main flex-1 min-w-0 overflow-y-auto overflow-x-hidden px-4 sm:px-8 py-6">
           <div className="max-w-7xl mx-auto">
             {/* View Router */}
             {selectedVM ? (
@@ -398,6 +406,13 @@ export default function App() {
           </div>
         </main>
       </div>
+
+      <MobileBottomNav
+        activeView={activeView}
+        onNavigate={handleNavigate}
+        onMore={() => setMobileNavOpen(true)}
+        themeMode={themeMode}
+      />
 
       {/* Global Command Palette (Ctrl+K) */}
       <CommandPalette
