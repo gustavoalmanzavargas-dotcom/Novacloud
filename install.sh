@@ -11,10 +11,26 @@ if [[ ! -r /etc/os-release ]]; then
   exit 1
 fi
 
-source /etc/os-release
-if [[ "${ID}" != "debian" || "${VERSION_ID%%.*}" -lt 12 ]]; then
-  echo "This installer supports Debian 12 and Debian 13 LXCs."
+# Parse os-release as data (never source it). Debian 12+ / Ubuntu 22.04+.
+OS_ID="$(sed -n 's/^ID=//p' /etc/os-release | head -1 | tr -d '"')"
+OS_VER="$(sed -n 's/^VERSION_ID=//p' /etc/os-release | head -1 | tr -d '"')"
+os_ok=0
+case "${OS_ID}" in
+  debian) [[ "${OS_VER%%.*}" =~ ^[0-9]+$ && "${OS_VER%%.*}" -ge 12 ]] && os_ok=1 ;;
+  ubuntu) maj="${OS_VER%%.*}"; min="${OS_VER#*.}"; min="${min%%.*}"
+          [[ "$maj" =~ ^[0-9]+$ && "$min" =~ ^[0-9]+$ ]] && (( maj*100+min >= 2204 )) && os_ok=1 ;;
+esac
+if [[ "${os_ok}" -ne 1 ]]; then
+  echo "This installer supports Debian 12+ and Ubuntu 22.04+ (found ${OS_ID} ${OS_VER})."
   exit 1
+fi
+echo "Detected ${OS_ID} ${OS_VER}."
+if [[ -x "$(dirname "${BASH_SOURCE[0]}")/scripts/nova-preflight.sh" ]]; then
+  bash "$(dirname "${BASH_SOURCE[0]}")/scripts/nova-preflight.sh" || true
+fi
+if [[ "${NOVA_INSTALL_DRY_RUN:-}" == "1" ]]; then
+  echo "Dry run: OS supported; would install packages, PostgreSQL, NovaCloud service and nginx. Nothing changed."
+  exit 0
 fi
 
 SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -34,35 +50,16 @@ if [[ "${APP_HOST}" == */* ]]; then
   echo "Using host ${APP_HOST%%/*}; CIDR suffixes are not used in web addresses."
   APP_HOST="${APP_HOST%%/*}"
 fi
-ADMIN_NAME="${NOVA_ADMIN_NAME:-}"
-if [[ -z "${ADMIN_NAME}" ]]; then
-  read -rp "Administrator name [Nova Administrator]: " ADMIN_NAME
-fi
-ADMIN_NAME="${ADMIN_NAME:-Nova Administrator}"
+ADMIN_NAME="${NOVA_ADMIN_NAME:-Nova Administrator}"
 ADMIN_EMAIL="${NOVA_ADMIN_EMAIL:-}"
-if [[ -z "${ADMIN_EMAIL}" ]]; then
-  read -rp "Administrator email: " ADMIN_EMAIL
-fi
-while [[ ! "${ADMIN_EMAIL}" =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]]; do
-  read -rp "Enter a valid administrator email: " ADMIN_EMAIL
-done
 ADMIN_PASSWORD="${NOVA_ADMIN_PASSWORD:-}"
-if [[ -z "${ADMIN_PASSWORD}" ]]; then
-  while true; do
-    read -rsp "Administrator password (minimum 12 characters): " ADMIN_PASSWORD
-    echo
-    if [[ ${#ADMIN_PASSWORD} -ge 12 ]]; then break; fi
-    echo "Password must contain at least 12 characters."
-  done
-  read -rsp "Confirm administrator password: " ADMIN_PASSWORD_CONFIRM
-  echo
-  if [[ "${ADMIN_PASSWORD}" != "${ADMIN_PASSWORD_CONFIRM}" ]]; then
-    echo "Passwords do not match."
+if [[ -n "${ADMIN_EMAIL}" || -n "${ADMIN_PASSWORD}" ]]; then
+  if [[ ! "${ADMIN_EMAIL}" =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ || ${#ADMIN_PASSWORD} -lt 12 ]]; then
+    echo "Seeded admin needs a valid NOVA_ADMIN_EMAIL and NOVA_ADMIN_PASSWORD (12+ characters), or set neither and create the first admin in the GUI."
     exit 1
   fi
-elif [[ ${#ADMIN_PASSWORD} -lt 12 ]]; then
-  echo "NOVA_ADMIN_PASSWORD must contain at least 12 characters."
-  exit 1
+else
+  echo "First administrator will be created in the GUI on first visit (no seeded admin)."
 fi
 GEMINI_API_KEY="${NOVA_GEMINI_API_KEY:-}"
 if [[ -z "${NOVA_UNATTENDED:-}" ]]; then
@@ -130,7 +127,9 @@ chmod 600 "${APP_DIR}/.env"
 cd "${APP_DIR}"
 npm install
 npm run db:migrate
-ADMIN_EMAIL="${ADMIN_EMAIL}" ADMIN_PASSWORD="${ADMIN_PASSWORD}" ADMIN_NAME="${ADMIN_NAME}" npm run admin:create
+if [[ -n "${ADMIN_EMAIL}" ]]; then
+    ADMIN_EMAIL="${ADMIN_EMAIL}" ADMIN_PASSWORD="${ADMIN_PASSWORD}" ADMIN_NAME="${ADMIN_NAME}" npm run admin:create
+fi
 npm run build
 
 if ! id novacloud >/dev/null 2>&1; then
@@ -231,5 +230,5 @@ fi
 echo
 echo "Cyverax Nova installation completed."
 echo "Open: ${APP_URL}"
-echo "Admin: ${ADMIN_EMAIL}"
+if [[ -n "${ADMIN_EMAIL}" ]]; then echo "Admin: ${ADMIN_EMAIL}"; else echo "Create your administrator account in the GUI now - setup closes after the first admin."; fi
 echo "Service status: systemctl status novacloud"
